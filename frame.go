@@ -18,10 +18,12 @@ package pyvenv
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // Frame types crossing the bridge. Mirrored in worker.py.
@@ -69,11 +71,38 @@ func readFrames(r io.Reader, onFrame func(map[string]any)) error {
 		if _, err := io.ReadFull(br, body); err != nil {
 			return err
 		}
+		// UseNumber keeps integers as their literal text; decoding to float64 would round any
+		// beyond 2^53.
 		var frame map[string]any
-		if err := json.Unmarshal(body, &frame); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if err := dec.Decode(&frame); err != nil {
 			// Skip malformed frames rather than tearing down the worker.
 			continue
 		}
 		onFrame(frame)
 	}
+}
+
+// normalizeFloats converts the non-integer number literals in a decoded JSON value to float64,
+// modifying maps and slices in place. Go encodes a whole float64 without a fraction, so a Python
+// 3.0 can still be unmarshaled into a Go integer field. Integer literals are left verbatim.
+func normalizeFloats(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if strings.ContainsAny(x.String(), ".eE") {
+			if f, err := x.Float64(); err == nil {
+				return f
+			}
+		}
+	case map[string]any:
+		for k, e := range x {
+			x[k] = normalizeFloats(e)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = normalizeFloats(e)
+		}
+	}
+	return v
 }

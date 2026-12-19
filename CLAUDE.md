@@ -7,6 +7,10 @@ stdin/stdout, and exposes typed `Call` into named Python functions.
 The [README](README.md) covers how to use the package. This file captures *why* it is shaped
 the way it is. The big design choices and the gotchas a future maintainer will hit.
 
+## Commit messages
+
+Do not add a `Co-Authored-By` trailer, or any other co-author attribution, to commit messages.
+
 ## Design Rationale
 
 ### Why a Go package, not a long-running RPC service
@@ -254,9 +258,16 @@ delivered even when ctx has no time left.
   a Python function that mutates global state) passes `nil` and avoids the json.Unmarshal.
 
 - **Python prints + module side effects go to the ring buffer, not the Go logger.** Print
-  statements in a user's Python function land in `stdout-a`/`stdout-b`. Operational logging
+  statements in a user's Python function land in `stdout-a`/`stdout-b`. They travel on a pipe of
+  their own (`cmd.ExtraFiles`, file descriptor 3 in the worker): the worker keeps a private
+  duplicate of stdout for frames and points file descriptor 1 at that pipe, so a print, native
+  code or a subprocess can't corrupt the frame stream. Operational logging
   on the Python side should write to stderr (also captured in the ring), or return data in
   the call result and let Go log it.
+
+- **Python code can't read stdin.** The worker reads frames from a private duplicate and points
+  file descriptor 0 at `/dev/null`, so `input()` raises `EOFError` and a subprocess that inherits
+  stdin sees EOF. Otherwise either could block on the pipe or swallow a frame.
 
 - **`Start` does not pre-warm the worker for tests.** Each test that spins up a `Venv` pays
   the full bootstrap cost (`python3 -m venv` is ~1s on a fast Mac, slower on Linux). Tests

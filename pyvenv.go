@@ -372,13 +372,25 @@ func (v *Venv) doStart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := cmd.Start(); err != nil {
+	// The worker's stdout carries frames, so whatever Python code prints gets a pipe of its own.
+	// The worker sees it as file descriptor 3.
+	printsR, printsW, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	cmd.ExtraFiles = []*os.File{printsW}
+	err = cmd.Start()
+	_ = printsW.Close() // the child holds its own copy; ours would keep printsR from reaching EOF
+	if err != nil {
+		_ = printsR.Close()
 		return fmt.Errorf("start worker: %w", err)
 	}
 
 	v.mu.Lock()
 	v.cmd = cmd
 	v.stdin = stdin
+	stdoutRW := v.stdoutRW
+	stderrRW := v.stderrRW
 	v.mu.Unlock()
 
 	// Reset call tracking from any prior incarnation.
@@ -394,9 +406,14 @@ func (v *Venv) doStart(ctx context.Context) error {
 	}
 	v.mu.Unlock()
 
-	// Forward worker stderr to the ring + logger.
+	// Forward Python's printed output and stderr to the rings. The goroutines use captured writers
+	// because Close clears the fields.
 	go func() {
-		_, _ = io.Copy(v.stderrRW, stderr)
+		_, _ = io.Copy(stdoutRW, printsR)
+		_ = printsR.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(stderrRW, stderr)
 	}()
 	go v.readLoop(stdout)
 	go v.waitLoop(cmd)
@@ -404,7 +421,7 @@ func (v *Venv) doStart(ctx context.Context) error {
 	// Wait for worker's ready frame.
 	if err := v.waitReady(ctx); err != nil {
 		// Kill the partially-spawned worker so its goroutines exit cleanly.
-		_ = v.stdin.Close()
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		return fmt.Errorf("waiting for worker ready: %w", err)
 	}
@@ -412,7 +429,7 @@ func (v *Venv) doStart(ctx context.Context) error {
 	// Load embedded sources via one Define frame.
 	if joined := strings.Join(v.cfg.Sources, "\n"); joined != "" {
 		if err := v.define(ctx, joined); err != nil {
-			_ = v.stdin.Close()
+			_ = stdin.Close()
 			_ = cmd.Process.Kill()
 			return fmt.Errorf("define sources: %w", err)
 		}
@@ -497,7 +514,7 @@ func (v *Venv) dispatch(frame map[string]any) {
 		ok, _ := frame["ok"].(bool)
 		errMsg, _ := frame["errorMessage"].(string)
 		errType, _ := frame["errorType"].(string)
-		raw, _ := json.Marshal(frame["result"])
+		raw, _ := json.Marshal(normalizeFloats(frame["result"]))
 		v.completeCall(callID, callResult{ok: ok, result: raw, errMsg: errMsg, errType: errType})
 	case frameError:
 		errMsg, _ := frame["errorMessage"].(string)

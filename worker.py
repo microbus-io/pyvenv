@@ -18,6 +18,7 @@
 
 import argparse
 import json
+import os
 import struct
 import sys
 import threading
@@ -26,12 +27,24 @@ from concurrent.futures import ThreadPoolExecutor
 
 GLOBALS = {}
 _stdout_lock = threading.Lock()
-_stdout = sys.stdout.buffer
-_stdin = sys.stdin.buffer
+# Frames go to a private duplicate of stdout. File descriptor 1 is then pointed at the pipe the Go
+# side passes as file descriptor 3, so that prints, native code and subprocesses reach the stdout
+# ring rather than the frame stream.
+_stdout = os.fdopen(os.dup(1), "wb")
+os.dup2(3, 1)
+os.close(3)
+sys.stdout.reconfigure(line_buffering=True)
+# Likewise for stdin: frames are read from a private duplicate, and user code that reads file
+# descriptor 0 sees EOF instead of swallowing frames.
+_stdin = os.fdopen(os.dup(0), "rb")
+_devnull = os.open(os.devnull, os.O_RDONLY)
+os.dup2(_devnull, 0)
+os.close(_devnull)
 
 
 def write_frame(obj):
-    data = json.dumps(obj, default=str).encode("utf-8")
+    # NaN and Infinity are not valid JSON and the Go side would drop the frame, so raise instead.
+    data = json.dumps(obj, default=str, allow_nan=False).encode("utf-8")
     with _stdout_lock:
         _stdout.write(struct.pack(">I", len(data)))
         _stdout.write(data)
@@ -65,7 +78,7 @@ def handle_define(op_id, code):
         compiled = compile(code, "<define>", "exec")
         exec(compiled, GLOBALS)
         write_frame({"type": "op_done", "opID": op_id, "ok": True})
-    except Exception as e:
+    except BaseException as e:  # including SystemExit, which would end the worker
         frame = {"type": "op_done", "opID": op_id, "ok": False}
         frame.update(_err_payload(e))
         write_frame(frame)
@@ -88,7 +101,7 @@ def handle_call(executor, call_id, func_name, args):
                 "ok": True,
                 "result": result,
             })
-        except Exception as e:
+        except BaseException as e:  # including SystemExit, which would end this pool thread
             frame = {"type": "call_done", "callID": call_id, "ok": False}
             frame.update(_err_payload(e))
             write_frame(frame)

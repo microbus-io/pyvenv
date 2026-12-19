@@ -19,7 +19,9 @@ package pyvenv
 import (
 	"context"
 	"errors"
+	"math"
 	"os/exec"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -870,5 +872,292 @@ func TestCall_Concurrent(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Errorf("concurrent Call failed: %v", err)
+	}
+}
+
+// TestCallAndAwait_NumberFidelity asserts integers beyond float64's 2^53 exact range survive the
+// trip from Python, while whole-valued Python floats still decode into Go integer fields.
+func TestCallAndAwait_NumberFidelity(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def numbers(args):
+    return {
+        "max": 2**63 - 1,
+        "min": -2**63,
+        "umax": 2**64 - 1,
+        "nested": [{"id": 2**53 + 1}],
+        "echoed": args["id"],
+        "whole": 6 / 2,
+        "frac": 0.1,
+    }
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	type item struct {
+		ID int64 `json:"id"`
+	}
+	type numbers struct {
+		Max    int64   `json:"max"`
+		Min    int64   `json:"min"`
+		Umax   uint64  `json:"umax"`
+		Nested []item  `json:"nested"`
+		Echoed int64   `json:"echoed"`
+		Whole  int     `json:"whole"`
+		Frac   float64 `json:"frac"`
+	}
+	want := numbers{
+		Max:    math.MaxInt64,
+		Min:    math.MinInt64,
+		Umax:   math.MaxUint64,
+		Nested: []item{{ID: 1<<53 + 1}},
+		Echoed: 1<<53 + 1,
+		Whole:  3,
+		Frac:   0.1,
+	}
+	var got numbers
+	err = v.CallAndAwait(ctx, "numbers", map[string]any{"id": int64(1<<53 + 1)}, &got)
+	if err != nil {
+		t.Errorf("CallAndAwait: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("CallAndAwait result = %+v, want %+v", got, want)
+	}
+}
+
+// TestCall_NonFiniteResult asserts a result JSON cannot represent (NaN, Infinity) fails the call
+// with a Python error rather than leaving the caller waiting, and that the worker stays usable.
+func TestCall_NonFiniteResult(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def parse(args):
+    return {"values": [1.0, float(args["s"])]}
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	for _, s := range []string{"nan", "inf", "-inf"} {
+		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := v.CallAndAwait(callCtx, "parse", map[string]any{"s": s}, nil)
+		callCancel()
+		if err == nil || !strings.Contains(err.Error(), "ValueError") {
+			t.Errorf("CallAndAwait(%s) = %v, want a ValueError", s, err)
+		}
+	}
+
+	var out struct {
+		Values []float64 `json:"values"`
+	}
+	if err := v.CallAndAwait(ctx, "parse", map[string]any{"s": "2.5"}, &out); err != nil {
+		t.Fatalf("CallAndAwait after failures: %v", err)
+	}
+	if !reflect.DeepEqual(out.Values, []float64{1, 2.5}) {
+		t.Errorf("Values = %v, want [1 2.5]", out.Values)
+	}
+}
+
+// TestCall_PythonOutput asserts anything user code writes to stdout, by whatever route, stays out
+// of the frame stream and lands in the stdout ring, separate from stderr.
+func TestCall_PythonOutput(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`import os, subprocess, sys
+print("from-module")
+def noisy(args):
+    print("from-print")
+    print("from-flush", flush=True)
+    print("x" * 20000)
+    os.write(1, b"from-fd\n")
+    subprocess.run(["echo", "from-subprocess"], check=True)
+    print("to-stderr", file=sys.stderr, flush=True)
+    return {"ok": True}
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Two calls: the second shows the frame stream is still in sync after the first one's output.
+	for i := range 2 {
+		var out struct {
+			OK bool `json:"ok"`
+		}
+		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := v.CallAndAwait(callCtx, "noisy", nil, &out)
+		callCancel()
+		if err != nil || !out.OK {
+			t.Fatalf("CallAndAwait #%d = %+v, %v", i+1, out, err)
+		}
+	}
+
+	// The rings are filled by separate goroutines, so allow them a moment to catch up.
+	want := []string{"from-module", "from-print", "from-flush", "from-fd", "from-subprocess"}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stdout, stderr := string(v.TailStdOut()), string(v.TailStdErr())
+		var missing []string
+		for _, w := range want {
+			if !strings.Contains(stdout, w) {
+				missing = append(missing, w)
+			}
+		}
+		if len(missing) == 0 && strings.Contains(stderr, "to-stderr") {
+			if strings.Contains(stdout, "to-stderr") || strings.Contains(stderr, "from-") {
+				t.Errorf("stdout and stderr are mixed: TailStdErr = %q", stderr)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TailStdOut is missing %v; TailStdErr = %q", missing, stderr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestCall_PythonStdin asserts user code that reads stdin sees EOF rather than blocking or
+// consuming protocol frames.
+func TestCall_PythonStdin(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`import subprocess
+def prompt(args):
+    return input()
+def child(args):
+    return subprocess.run(["cat"], stdout=subprocess.PIPE, check=True).stdout.decode()
+def echo(args):
+    return args
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	call := func(fn string, args, result any) error {
+		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer callCancel()
+		return v.CallAndAwait(callCtx, fn, args, result)
+	}
+
+	var out string
+	if err := call("child", nil, &out); err != nil || out != "" {
+		t.Errorf("child = %q, %v, want empty output", out, err)
+	}
+	if err := call("prompt", nil, nil); err == nil || !strings.Contains(err.Error(), "EOFError") {
+		t.Errorf("prompt = %v, want an EOFError", err)
+	}
+	if err := call("echo", "hello", &out); err != nil || out != "hello" {
+		t.Errorf("echo = %q, %v, want hello", out, err)
+	}
+}
+
+// TestCall_SystemExit asserts sys.exit in a Python function fails only that call, whether it runs
+// before or after the worker has attached its completion callback.
+func TestCall_SystemExit(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`import sys, time
+def leave(args):
+    time.sleep(args["delay"])
+    sys.exit(3)
+def echo(args):
+    return args
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	call := func(fn string, args, result any) error {
+		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer callCancel()
+		return v.CallAndAwait(callCtx, fn, args, result)
+	}
+
+	for _, delay := range []float64{0, 0.3} {
+		err := call("leave", map[string]any{"delay": delay}, nil)
+		if err == nil || !strings.Contains(err.Error(), "SystemExit: 3") {
+			t.Errorf("leave(%v) = %v, want SystemExit: 3", delay, err)
+		}
+		// MaxWorkers is 1, so this also shows the pool thread survived.
+		var out string
+		if err := call("echo", "hello", &out); err != nil || out != "hello" {
+			t.Errorf("echo after leave(%v) = %q, %v, want hello", delay, out, err)
+		}
+	}
+}
+
+// TestStart_SystemExit asserts sys.exit at module level fails Start promptly rather than leaving
+// it waiting for ctx to expire.
+func TestStart_SystemExit(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{Sources: []string{"import sys\nsys.exit(3)\n"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err == nil || !strings.Contains(err.Error(), "SystemExit: 3") {
+		t.Errorf("Start = %v, want SystemExit: 3", err)
 	}
 }

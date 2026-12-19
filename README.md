@@ -156,7 +156,10 @@ Python → Go:
 {"type": "pong"}
 ```
 
-Frames are exchanged over `worker.py`'s stdin/stdout. Stderr is captured into a per-stream ring buffer accessible via `TailStdErr`.
+Frames are exchanged over `worker.py`'s stdin/stdout. Output that Python code writes to stdout or stderr is kept apart from the frames and captured into per-stream ring buffers accessible via `TailStdOut` and `TailStdErr`. Python code that reads stdin sees end-of-file.
+
+JSON has no representation for `NaN` or `Infinity`, so a Python function that returns one fails the call with a
+`ValueError`. Convert such values to `None` to receive them as JSON `null`.
 
 ## Result cache
 
