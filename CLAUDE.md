@@ -71,9 +71,9 @@ version. Bumping the Go module bumps both halves of the protocol. No semver coor
 
 The size cost is ~3 KB embedded; negligible.
 
-### Why `Start` is serialized via a mutex
+### Why `Start` is serialized via a lock
 
-`startMu` wraps the entire `Start` method. A concurrent second `Start` blocks until the first
+`startLock` wraps the entire `Start` method. A concurrent second `Start` blocks until the first
 returns, then observes `stateReady` and returns immediately.
 
 The earlier design used a `readyCh` that was both:
@@ -85,16 +85,17 @@ The first close had to come before Define ran (it was what unblocked Define), an
 had to come after (to let other waiters know Start was actually finished). Putting both onto
 one channel ended in a double-close panic the first time Start ran successfully.
 
-Two channels would have worked, but a mutex is simpler: Start either runs or waits for a
+Two channels would have worked, but a lock is simpler: Start either runs or waits for a
 prior Start to finish, and the channel `workerReadyCh` is left to do exactly one thing —
 signal the worker's `ready` frame. The state field tells callers what happened. No subtle
 channel ownership.
 
 The cost: a goroutine calling `Start` while another is mid-`Start` blocks until the first
 finishes. That's the right behavior — there's no useful work for two concurrent Start calls
-to do anyway.
+to do anyway. The wait ends with the second caller's own ctx, which is why the lock is a channel of
+capacity 1 and not a `sync.Mutex`.
 
-`Close` takes `startMu` too, after canceling the ctx of a Start in progress. Without it, Close
+`Close` takes `startLock` too, after canceling the ctx of a Start in progress. Without it, Close
 could tear down the rings and `BaseDir` under a running Start, which would then spawn a worker
 that nothing owns.
 
@@ -300,7 +301,7 @@ delivered even when ctx has no time left.
 - **`workerReadyOnce` is reset on each Start.** Without the reset, a Start-after-Died would
   see the `Do` already fired (from the previous worker's ready frame) and skip the channel
   close, leaving the new doStart blocked on `waitReady` forever. The reset is safe because
-  the prior worker's dispatch goroutine has exited by the time we re-enter Start (`startMu`
+  the prior worker's dispatch goroutine has exited by the time we re-enter Start (`startLock`
   ensures sequencing, the dead worker's stdout is closed).
 
 - **`Call` ignores `result` if it's nil.** A caller that doesn't need the return value (e.g.

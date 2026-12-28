@@ -177,7 +177,9 @@ type Venv struct {
 
 	ownsBaseDir bool // BaseDir is a temp directory that New created, which Close removes.
 
-	startMu sync.Mutex // serializes Start; one Start at a time per Venv.
+	// startLock serializes Start; one Start at a time per Venv. Sending takes it and receiving releases it. It
+	// is a channel rather than a mutex so that waiting for it can end with a ctx.
+	startLock chan struct{}
 
 	mu       sync.Mutex
 	state    venvState
@@ -294,6 +296,7 @@ func New(cfg Config) (*Venv, error) {
 		cfg:         cfg,
 		ownsBaseDir: ownsBaseDir,
 		calls:       map[string]*callEntry{},
+		startLock:   make(chan struct{}, 1),
 
 		closing:       closing,
 		cancelClosing: cancelClosing,
@@ -309,8 +312,17 @@ func New(cfg Config) (*Venv, error) {
 func (v *Venv) Start(ctx context.Context) error {
 	// Serialize Start: a second concurrent Start blocks until the first finishes, then
 	// observes the resulting state and returns immediately if Ready.
-	v.startMu.Lock()
-	defer v.startMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case v.startLock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-v.closing.Done():
+		return ErrClosed
+	}
+	defer func() { <-v.startLock }()
 
 	if v.closed.Load() {
 		return ErrClosed
@@ -1044,8 +1056,8 @@ func (v *Venv) Close(ctx context.Context) error {
 	// Interrupt a Start in progress and wait for it to return, so that it can't go on to spawn a worker
 	// or to write to BaseDir after they are cleaned up here. A Start from now on returns ErrClosed.
 	v.cancelClosing()
-	v.startMu.Lock()
-	defer v.startMu.Unlock()
+	v.startLock <- struct{}{}
+	defer func() { <-v.startLock }()
 
 	v.mu.Lock()
 	v.state = stateClosed

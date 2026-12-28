@@ -2011,3 +2011,30 @@ def ok(args): return 7
 		t.Errorf("ok after boom: %v", err)
 	}
 }
+
+// TestStart_WaitHonorsCtx asserts a Start that waits for another one to finish returns when its own ctx ends.
+func TestStart_WaitHonorsCtx(t *testing.T) {
+	hasPython3(t)
+	v, err := New(Config{Sources: []string{"import time\ntime.sleep(30)\n"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFirst()
+	first := make(chan error, 1)
+	go func() { first <- v.Start(firstCtx) }()
+	time.Sleep(200 * time.Millisecond) // let the first one begin
+
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if err := v.Start(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("second Start = %v, want DeadlineExceeded", err)
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("second Start took %v with a ctx of 75ms", took)
+	}
+	cancelFirst()
+	<-first
+}
