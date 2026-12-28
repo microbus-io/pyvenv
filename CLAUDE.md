@@ -119,7 +119,8 @@ sub-activation / recovery loop without bookkeeping for the never-ready case.
 
 Start writes `BaseDir/meta/.requirements` containing `strings.Join(Requirements, "\n")`.
 Subsequent Starts compare current Requirements against this file; if unchanged, pip install
-is skipped.
+is skipped. The marker is removed before the venv is created and before each pip install, so it
+never outlives the packages it lists.
 
 A SHA256 (or any hash) would work too, but adds nothing — pip cares about the order of
 arguments to `pip install`, so any reorder is a "real" change. The literal joined string is

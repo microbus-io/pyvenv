@@ -17,6 +17,7 @@ limitations under the License.
 package pyvenv
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"math"
@@ -1530,4 +1531,69 @@ exec sleep 30
 	if _, err := os.Stat(pipPath(venvDir)); err != nil {
 		t.Errorf("pip after the second Start: %v", err)
 	}
+}
+
+// TestStart_Requirements asserts Start installs the requirements, skips the install when they are
+// unchanged, and installs them again when the venv had to be created again.
+func TestStart_Requirements(t *testing.T) {
+	// Everything pip needs is in a local wheel
+	t.Setenv("PIP_NO_INDEX", "1")
+	t.Setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+	wheel := filepath.Join(t.TempDir(), "pyvenvprobe-1.0-py3-none-any.whl")
+	f, err := os.Create(wheel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for _, file := range [][2]string{
+		{"pyvenvprobe.py", "VALUE = 42\n"},
+		{"pyvenvprobe-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: pyvenvprobe\nVersion: 1.0\n"},
+		{"pyvenvprobe-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"},
+		{"pyvenvprobe-1.0.dist-info/RECORD", "pyvenvprobe.py,,\npyvenvprobe-1.0.dist-info/METADATA,,\npyvenvprobe-1.0.dist-info/WHEEL,,\npyvenvprobe-1.0.dist-info/RECORD,,\n"},
+	} {
+		w, err := zw.Create(file[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(file[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(zw.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		BaseDir:      t.TempDir(),
+		Requirements: []string{wheel},
+		Sources:      []string{"import pyvenvprobe\ndef value(args): return pyvenvprobe.VALUE\n"},
+	}
+	check := func() {
+		t.Helper()
+		v := startVenv(t, cfg)
+		defer v.Close(context.Background())
+		var out int
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := v.CallAndAwait(ctx, "value", nil, &out); err != nil || out != 42 {
+			t.Errorf("value = %d, %v, want 42", out, err)
+		}
+	}
+	check()
+
+	// With the venv intact, pip is not run: it would fail without the wheel
+	hidden := wheel + ".hidden"
+	if err := os.Rename(wheel, hidden); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := os.Rename(hidden, wheel); err != nil {
+		t.Fatal(err)
+	}
+
+	// The marker of the prior install must not stop the install into a new venv
+	if err := os.RemoveAll(filepath.Join(cfg.BaseDir, "venv")); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }

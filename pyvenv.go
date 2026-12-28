@@ -343,11 +343,16 @@ func (v *Venv) doStart(ctx context.Context) error {
 	// Bootstrap the venv if needed. The marker is there only while the venv is being created, so finding it
 	// means that an earlier creation was interrupted, which can leave a python binary with no pip.
 	creatingPath := filepath.Join(metaDir, ".creating")
+	requirementsPath := filepath.Join(metaDir, ".requirements")
 	_, err := os.Stat(creatingPath)
 	interrupted := err == nil
 	if interrupted || !venvBinaryExists(venvDir) {
 		v.logInfo(ctx, "creating venv", "dir", venvDir)
 		if err := os.WriteFile(creatingPath, nil, 0o644); err != nil {
+			return fmt.Errorf("create venv: %w", err)
+		}
+		// A new venv has none of the packages that the marker lists
+		if err := os.Remove(requirementsPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("create venv: %w", err)
 		}
 		cmd := exec.CommandContext(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", venvDir)
@@ -363,11 +368,12 @@ func (v *Venv) doStart(ctx context.Context) error {
 
 	// Run pip install if Requirements changed since the last successful install.
 	if len(v.cfg.Requirements) > 0 {
-		markerPath := filepath.Join(metaDir, ".requirements")
 		want := strings.Join(v.cfg.Requirements, "\n")
-		got, _ := os.ReadFile(markerPath)
+		got, _ := os.ReadFile(requirementsPath)
 		if string(got) != want {
 			v.logInfo(ctx, "pip install", "packages", v.cfg.Requirements)
+			// An install that fails can leave the venv changed, so the marker no longer describes it
+			_ = os.Remove(requirementsPath)
 			args := append([]string{"install"}, v.cfg.Requirements...)
 			cmd := exec.CommandContext(ctx, pipPath(venvDir), args...)
 			cmd.Stdout = v.stdoutRW
@@ -375,7 +381,7 @@ func (v *Venv) doStart(ctx context.Context) error {
 			if err := cmd.Run(); err != nil {
 				return fmt.Errorf("pip install: %w", err)
 			}
-			_ = os.WriteFile(markerPath, []byte(want), 0o644)
+			_ = os.WriteFile(requirementsPath, []byte(want), 0o644)
 		}
 	}
 
