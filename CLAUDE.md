@@ -335,7 +335,7 @@ delivered even when ctx has no time left.
   Windows lacks, and the paths assume `venv/bin`. The package still compiles there
   (`proc_other.go`), so that a program that only imports it can be built.
 
-- **`hasPython3` skips, doesn't fail.** Tests that need a real Python skip when `python3 -m
+- **`requirePython3` skips, doesn't fail.** Tests that need a real Python skip when `python3 -m
   venv --help` fails, so the suite stays green on minimal CI images without `python3-venv`.
   The CI workflow runs the same check as a step of its own, so there a missing `venv` fails the
   job. Locally, `go test -v ./...` shows whether the integration tests are PASS or SKIP.

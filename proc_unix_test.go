@@ -58,8 +58,7 @@ func TestCall_WorkerNotReading(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	var out int
 	if err := v.Await(ctx, callID, &out); err != nil || out != size {
 		t.Errorf("Await = %d, %v, want %d", out, err, size)
@@ -76,15 +75,10 @@ func TestStart_CtxEndsSubprocesses(t *testing.T) {
 	if err := os.WriteFile(interp, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	v, err := New(Config{PythonInterpreter: interp})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	v := newVenv(t, Config{PythonInterpreter: interp})
+	ctx := testCtx(t, time.Second)
 	began := time.Now()
-	err = v.Start(ctx)
+	err := v.Start(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Start = %v, want DeadlineExceeded", err)
 	}
@@ -115,8 +109,7 @@ func TestCall_AfterInterrupt(t *testing.T) {
 	if err := v.worker.cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	if err := v.CallAndAwait(ctx, "nap", nil, nil); err != nil {
 		t.Errorf("call after SIGINT: %v", err)
 	}

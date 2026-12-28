@@ -34,28 +34,49 @@ import (
 	"time"
 )
 
-// hasPython3 returns true when a `python3 -m venv --help` invocation succeeds. Tests that
-// need a real Python skip when this returns false, so the suite stays green on minimal
-// images (e.g. debian-slim without python3-venv).
-func hasPython3(t *testing.T) bool {
+// requirePython3 skips the test unless a `python3 -m venv --help` invocation succeeds, so the suite stays green
+// on minimal images (e.g. debian-slim without python3-venv).
+func requirePython3(t *testing.T) {
 	t.Helper()
-	cmd := exec.Command("python3", "-m", "venv", "--help")
-	if err := cmd.Run(); err != nil {
+	if err := exec.Command("python3", "-m", "venv", "--help").Run(); err != nil {
 		t.Skip("python3 venv not available:", err)
-		return false
 	}
-	return true
 }
 
-// TestNew_Defaults asserts the zero-value Config fills in sensible defaults and the Venv is
-// constructible without spawning anything.
-func TestNew_Defaults(t *testing.T) {
-	t.Parallel()
-	v, err := New(Config{})
+// newVenv returns a Venv that is not started and that is closed when the test ends.
+func newVenv(t *testing.T, cfg Config) *Venv {
+	t.Helper()
+	v, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer v.Close(context.Background())
+	t.Cleanup(func() { _ = v.Close(context.Background()) })
+	return v
+}
+
+// startVenv returns a started Venv that is closed when the test ends. It skips the test if there is no
+// Python to run it.
+func startVenv(t *testing.T, cfg Config) *Venv {
+	t.Helper()
+	requirePython3(t)
+	v := newVenv(t, cfg)
+	if err := v.Start(testCtx(t, 60*time.Second)); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return v
+}
+
+// testCtx returns a ctx that ends after the timeout, or with the test.
+func testCtx(t *testing.T, timeout time.Duration) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestNew_Defaults(t *testing.T) {
+	t.Parallel()
+	v := newVenv(t, Config{})
 
 	if v.cfg.PythonInterpreter != "python3" {
 		t.Errorf("PythonInterpreter default = %q, want python3", v.cfg.PythonInterpreter)
@@ -150,27 +171,14 @@ func TestClose_Idempotent(t *testing.T) {
 // TestCallAndAwait_NoRequirements covers the happy path with no pip install: spawn a venv,
 // load a trivial function, CallAndAwait it, get the result back.
 func TestCallAndAwait_NoRequirements(t *testing.T) {
-	// No parallel - spawns a real Python venv and bootstraps it on disk.
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def echo(args):
     return {"echoed": args.get("text", "")}
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 	if !v.Ready() {
 		t.Fatal("Ready() = false after successful Start")
 	}
@@ -178,7 +186,7 @@ func TestCallAndAwait_NoRequirements(t *testing.T) {
 	var out struct {
 		Echoed string `json:"echoed"`
 	}
-	err = v.CallAndAwait(ctx, "echo", map[string]any{"text": "hello"}, &out)
+	err := v.CallAndAwait(ctx, "echo", map[string]any{"text": "hello"}, &out)
 	if err != nil {
 		t.Fatalf("CallAndAwait: %v", err)
 	}
@@ -190,26 +198,14 @@ func TestCallAndAwait_NoRequirements(t *testing.T) {
 // TestCall_Await_Split exercises the split API: Call returns a callID, a separate goroutine
 // (or the same one) then Awaits using that callID.
 func TestCall_Await_Split(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def echo(args):
     return {"echoed": args.get("text", "")}
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	callID, err := v.Call(ctx, "echo", map[string]any{"text": "split"})
 	if err != nil {
@@ -239,10 +235,8 @@ func TestCall_Await_Split(t *testing.T) {
 // call resumable: a subsequent Await on the same callID picks up the result once Python
 // finishes.
 func TestAwait_CtxExpiryDoesNotConsume(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	requirePython3(t)
+	v := newVenv(t, Config{
 		Sources: []string{
 			`import time
 def slow(args):
@@ -251,10 +245,6 @@ def slow(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -299,10 +289,8 @@ def slow(args):
 // the eventual result. This is the workflow-task pattern the library was redesigned for:
 // the workflow retries the task, each retry re-enters Await on the same persisted callID.
 func TestAwait_MultipleTimeoutsThenSuccess(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	requirePython3(t)
+	v := newVenv(t, Config{
 		Sources: []string{
 			`import time
 def slowval(args):
@@ -311,10 +299,6 @@ def slowval(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -360,10 +344,7 @@ def slowval(args):
 // TestResult_NonBlocking verifies Result returns (false, nil) for a still-running call and
 // (true, nil) with the result populated once the call completes.
 func TestResult_NonBlocking(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`import time
 def slow(args):
@@ -372,16 +353,7 @@ def slow(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	callID, err := v.Call(ctx, "slow", map[string]any{"seconds": 1})
 	if err != nil {
@@ -415,26 +387,14 @@ def slow(args):
 // TestResult_AfterCompletion verifies Result returns (true, nil) and populates the result
 // when the Python call has already finished.
 func TestResult_AfterCompletion(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def double(args):
     return {"v": args["x"] * 2}
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	callID, err := v.Call(ctx, "double", map[string]any{"x": 21})
 	if err != nil {
@@ -469,10 +429,8 @@ func TestResult_AfterCompletion(t *testing.T) {
 // work finishes returns (false, nil) before that deadline and without consuming the entry; a later Poll with time
 // to spare delivers the result; and a Poll on an already-expired ctx returns the ctx error.
 func TestPoll_StillRunningThenDone(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	requirePython3(t)
+	v := newVenv(t, Config{
 		Sources: []string{
 			`import time
 def slow(args):
@@ -481,10 +439,6 @@ def slow(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -544,16 +498,12 @@ def slow(args):
 
 // TestLivenessCallback_Ready asserts the callback fires StateReady after a successful Start.
 func TestLivenessCallback_Ready(t *testing.T) {
-	// No parallel - spawns a real Python venv.
-	if !hasPython3(t) {
-		return
-	}
 	var (
 		mu     sync.Mutex
 		states []State
 		done   = make(chan struct{}, 4)
 	)
-	v, err := New(Config{
+	startVenv(t, Config{
 		Sources: []string{`def noop(args): return None
 `},
 		LivenessCallback: func(state State, err error) {
@@ -563,16 +513,6 @@ func TestLivenessCallback_Ready(t *testing.T) {
 			done <- struct{}{}
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
 
 	select {
 	case <-done:
@@ -589,17 +529,13 @@ func TestLivenessCallback_Ready(t *testing.T) {
 // TestLivenessCallback_Died asserts the callback fires StateDied when the subprocess exits
 // unexpectedly (we kill it ourselves to simulate a crash).
 func TestLivenessCallback_Died(t *testing.T) {
-	// No parallel - spawns a real Python venv and kills it.
-	if !hasPython3(t) {
-		return
-	}
 	var (
 		mu    sync.Mutex
 		seen  []State
 		ready = make(chan struct{}, 1)
 		died  = make(chan struct{}, 1)
 	)
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{`def noop(args): return None
 `},
 		LivenessCallback: func(state State, err error) {
@@ -620,16 +556,6 @@ func TestLivenessCallback_Died(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
 	select {
 	case <-ready:
 	case <-time.After(2 * time.Second):
@@ -654,7 +580,7 @@ func TestLivenessCallback_Died(t *testing.T) {
 	}
 
 	// A Call after Died should return ErrDied.
-	_, err = v.Call(context.Background(), "noop", nil)
+	_, err := v.Call(context.Background(), "noop", nil)
 	if !errors.Is(err, ErrDied) {
 		t.Errorf("Call after Died: got %v, want ErrDied", err)
 	}
@@ -663,10 +589,7 @@ func TestLivenessCallback_Died(t *testing.T) {
 // TestAwait_AfterDeath asserts that an Await parked on an in-flight call wakes with ErrDied
 // when the subprocess crashes.
 func TestAwait_AfterDeath(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`import time
 def slow(args):
@@ -675,16 +598,7 @@ def slow(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	callID, err := v.Call(ctx, "slow", nil)
 	if err != nil {
@@ -719,21 +633,13 @@ def slow(args):
 // TestStart_Idempotent asserts that two concurrent Start calls converge on the same readiness
 // rather than each spawning a worker.
 func TestStart_Idempotent(t *testing.T) {
-	// No parallel - spawns a real Python venv.
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	requirePython3(t)
+	v := newVenv(t, Config{
 		Sources: []string{`def noop(args): return None
 `},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 60*time.Second)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -764,11 +670,7 @@ func TestTail_PreStart_NilSafe(t *testing.T) {
 // TestSources_Order asserts the caller controls ordering by passing helpers
 // before service.py-equivalent definitions.
 func TestSources_Order(t *testing.T) {
-	// No parallel - spawns a real Python venv.
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`MULTIPLIER = 3
 `,
@@ -778,16 +680,7 @@ func TestSources_Order(t *testing.T) {
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 	var out struct {
 		Value int `json:"value"`
 	}
@@ -801,26 +694,13 @@ func TestSources_Order(t *testing.T) {
 
 // TestCall_PythonError surfaces the Python exception type and message through Await's error.
 func TestCall_PythonError(t *testing.T) {
-	// No parallel - spawns a real Python venv.
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{`def boom(args):
     raise ValueError("expected")
 `},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	err = v.CallAndAwait(ctx, "boom", nil, nil)
+	ctx := testCtx(t, 60*time.Second)
+	err := v.CallAndAwait(ctx, "boom", nil, nil)
 	if err == nil {
 		t.Fatal("CallAndAwait: expected error from raising function, got nil")
 	}
@@ -833,26 +713,13 @@ func TestCall_PythonError(t *testing.T) {
 // and asserts they all complete with correct results. Exercises the calls map and stdin
 // write serialization under contention.
 func TestCall_Concurrent(t *testing.T) {
-	// No parallel - spawns a real Python venv.
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		MaxWorkers: 4,
 		Sources: []string{`def square(args):
     return {"v": args["x"] * args["x"]}
 `},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	const N = 16
 	var wg sync.WaitGroup
@@ -884,10 +751,7 @@ func TestCall_Concurrent(t *testing.T) {
 // TestCallAndAwait_NumberFidelity asserts integers beyond float64's 2^53 exact range survive the
 // trip from Python, while whole-valued Python floats still decode into Go integer fields.
 func TestCallAndAwait_NumberFidelity(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def numbers(args):
     return {
@@ -902,16 +766,7 @@ func TestCallAndAwait_NumberFidelity(t *testing.T) {
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	type item struct {
 		ID int64 `json:"id"`
@@ -935,7 +790,7 @@ func TestCallAndAwait_NumberFidelity(t *testing.T) {
 		Frac:   0.1,
 	}
 	var got numbers
-	err = v.CallAndAwait(ctx, "numbers", map[string]any{"id": int64(1<<53 + 1)}, &got)
+	err := v.CallAndAwait(ctx, "numbers", map[string]any{"id": int64(1<<53 + 1)}, &got)
 	if err != nil {
 		t.Errorf("CallAndAwait: %v", err)
 	}
@@ -947,26 +802,14 @@ func TestCallAndAwait_NumberFidelity(t *testing.T) {
 // TestCall_NonFiniteResult asserts a result JSON cannot represent (NaN, Infinity) fails the call
 // with a Python error rather than leaving the caller waiting, and that the worker stays usable.
 func TestCall_NonFiniteResult(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def parse(args):
     return {"values": [1.0, float(args["s"])]}
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	for _, s := range []string{"nan", "inf", "-inf"} {
 		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -991,10 +834,7 @@ func TestCall_NonFiniteResult(t *testing.T) {
 // TestCall_PythonOutput asserts anything user code writes to stdout, by whatever route, stays out
 // of the frame stream and lands in the stdout ring, separate from stderr.
 func TestCall_PythonOutput(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`import os, subprocess, sys
 print("from-module")
@@ -1009,16 +849,7 @@ def noisy(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	// Two calls: the second shows the frame stream is still in sync after the first one's output.
 	for i := range 2 {
@@ -1060,10 +891,7 @@ def noisy(args):
 // TestCall_PythonStdin asserts user code that reads stdin sees EOF rather than blocking or
 // consuming protocol frames.
 func TestCall_PythonStdin(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`import subprocess
 def prompt(args):
@@ -1075,16 +903,7 @@ def echo(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 	call := func(fn string, args, result any) error {
 		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer callCancel()
@@ -1106,10 +925,7 @@ def echo(args):
 // TestCall_SystemExit asserts sys.exit in a Python function fails only that call, whether it runs
 // before or after the worker has attached its completion callback.
 func TestCall_SystemExit(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`import sys, time
 def leave(args):
@@ -1120,16 +936,7 @@ def echo(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 	call := func(fn string, args, result any) error {
 		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer callCancel()
@@ -1152,17 +959,10 @@ def echo(args):
 // TestStart_SystemExit asserts sys.exit at module level fails Start promptly rather than leaving
 // it waiting for ctx to expire.
 func TestStart_SystemExit(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{Sources: []string{"import sys\nsys.exit(3)\n"}})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
+	requirePython3(t)
+	v := newVenv(t, Config{Sources: []string{"import sys\nsys.exit(3)\n"}})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 20*time.Second)
 	if err := v.Start(ctx); err == nil || !strings.Contains(err.Error(), "SystemExit: 3") {
 		t.Errorf("Start = %v, want SystemExit: 3", err)
 	}
@@ -1172,32 +972,20 @@ func TestStart_SystemExit(t *testing.T) {
 // escapes and JSON refuses, fails the call rather than leaving the caller waiting, and that a caller
 // who passes no result is not failed by it.
 func TestCall_InvalidResultFailsCall(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def lone(args):
     return {"s": "\ud800"}
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	var out struct {
 		S string `json:"s"`
 	}
 	callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
-	err = v.CallAndAwait(callCtx, "lone", nil, &out)
+	err := v.CallAndAwait(callCtx, "lone", nil, &out)
 	callCancel()
 	if err == nil || !strings.Contains(err.Error(), "invalid result") {
 		t.Errorf("CallAndAwait = %v, want an invalid result", err)
@@ -1211,10 +999,7 @@ func TestCall_InvalidResultFailsCall(t *testing.T) {
 // a time.Duration is an integer of nanoseconds both ways, a nil list or map is an empty one, and the
 // names of the result match the json tags exactly.
 func TestCall_JSONEncoding(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def describe(args):
     return {
@@ -1227,16 +1012,7 @@ func TestCall_JSONEncoding(t *testing.T) {
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	type in struct {
 		Timeout time.Duration     `json:"timeout"`
@@ -1250,7 +1026,7 @@ func TestCall_JSONEncoding(t *testing.T) {
 		Map     string        `json:"map"`
 		Name    string        `json:"name"`
 	}
-	err = v.CallAndAwait(ctx, "describe", in{Timeout: 90 * time.Second}, &out)
+	err := v.CallAndAwait(ctx, "describe", in{Timeout: 90 * time.Second}, &out)
 	if err != nil {
 		t.Fatalf("CallAndAwait: %v", err)
 	}
@@ -1268,26 +1044,14 @@ func TestCall_JSONEncoding(t *testing.T) {
 // TestCall_DuplicateNames asserts that when two keys of a dict have the same JSON name, the last one
 // wins and is not merged with the first.
 func TestCall_DuplicateNames(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def dup(args):
     return {1: {"a": 1}, "1": {"b": 2}}
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	var out map[string]map[string]int
 	if err := v.CallAndAwait(ctx, "dup", nil, &out); err != nil {
@@ -1302,10 +1066,7 @@ func TestCall_DuplicateNames(t *testing.T) {
 // TestCall_DeepResultFailsCall asserts a result nested too deeply to decode fails the call rather than
 // leaving the caller waiting. Python itself refuses to encode it in some versions.
 func TestCall_DeepResultFailsCall(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def deep(args):
     r = []
@@ -1315,21 +1076,12 @@ func TestCall_DeepResultFailsCall(t *testing.T) {
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	ctx := testCtx(t, 60*time.Second)
 
 	var out any
 	callCtx, callCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer callCancel()
-	err = v.CallAndAwait(callCtx, "deep", nil, &out)
+	err := v.CallAndAwait(callCtx, "deep", nil, &out)
 	if err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("CallAndAwait = %v, want the call to fail", err)
 	}
@@ -1338,10 +1090,7 @@ func TestCall_DeepResultFailsCall(t *testing.T) {
 // TestTailStdErr_Traceback asserts the traceback of a failed call is in the stderr buffer by the time the
 // call returns, and is not in the error.
 func TestTailStdErr_Traceback(t *testing.T) {
-	if !hasPython3(t) {
-		return
-	}
-	v, err := New(Config{
+	v := startVenv(t, Config{
 		Sources: []string{
 			`def inner():
     raise ValueError("expected")
@@ -1351,18 +1100,9 @@ def outer(args):
 `,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
+	ctx := testCtx(t, 60*time.Second)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	err = v.CallAndAwait(ctx, "outer", nil, nil)
+	err := v.CallAndAwait(ctx, "outer", nil, nil)
 	if err == nil || strings.Contains(err.Error(), "Traceback") {
 		t.Errorf("CallAndAwait = %v, want an error without the traceback", err)
 	}
@@ -1415,24 +1155,6 @@ func TestCompleteCall_RacesClose(t *testing.T) {
 	}
 }
 
-// startVenv returns a started Venv that is closed when the test ends. It skips the test if there is no
-// Python to run it.
-func startVenv(t *testing.T, cfg Config) *Venv {
-	t.Helper()
-	hasPython3(t)
-	v, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = v.Close(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	return v
-}
-
 // TestClose_BaseDir asserts Close removes the temp directory that New created but keeps one that the
 // caller set, whose venv a later Venv reuses.
 func TestClose_BaseDir(t *testing.T) {
@@ -1462,15 +1184,10 @@ func TestClose_BaseDir(t *testing.T) {
 // TestStart_WorkerExits asserts Start returns when the worker exits while loading the sources, rather than
 // waiting for ctx to end.
 func TestStart_WorkerExits(t *testing.T) {
-	hasPython3(t)
-	v, err := New(Config{Sources: []string{"import os\nos._exit(3)\n"}})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	err = v.Start(ctx)
+	requirePython3(t)
+	v := newVenv(t, Config{Sources: []string{"import os\nos._exit(3)\n"}})
+	ctx := testCtx(t, 60*time.Second)
+	err := v.Start(ctx)
 	if !errors.Is(err, ErrDied) || !strings.Contains(err.Error(), "exit status 3") {
 		t.Errorf("Start = %v, want ErrDied with exit status 3", err)
 	}
@@ -1482,8 +1199,7 @@ func TestStart_AfterDeath(t *testing.T) {
 def die(args): os._exit(1)
 def ok(args): return 7
 `}})
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 60*time.Second)
 	for range 2 {
 		if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
 			t.Fatalf("die = %v, want ErrDied", err)
@@ -1501,7 +1217,7 @@ def ok(args): return 7
 // TestStart_InterruptedBootstrap asserts a Start whose ctx ends while the venv is being created, after its
 // python binary is in place but before pip is, does not break the next Start.
 func TestStart_InterruptedBootstrap(t *testing.T) {
-	hasPython3(t)
+	requirePython3(t)
 	interp := filepath.Join(t.TempDir(), "python-slow")
 	script := `#!/bin/sh
 for dir; do :; done
@@ -1512,13 +1228,9 @@ exec sleep 30
 	if err := os.WriteFile(interp, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	v, err := New(Config{PythonInterpreter: interp})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
+	v := newVenv(t, Config{PythonInterpreter: interp})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err = v.Start(ctx)
+	err := v.Start(ctx)
 	cancel()
 	venvDir := filepath.Join(v.cfg.BaseDir, "venv")
 	if err == nil || !venvBinaryExists(venvDir) {
@@ -1610,8 +1322,7 @@ def flood(args):
         f.flush()
     return 1
 `}})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	for range 2 {
 		if err := v.CallAndAwait(ctx, "flood", nil, nil); err != nil {
 			t.Fatalf("flood: %v", err)
@@ -1658,7 +1369,7 @@ func loadingSources(v *Venv) bool {
 // TestClose_DuringStart asserts Close interrupts a Start in progress, at any stage of it, and leaves
 // nothing behind.
 func TestClose_DuringStart(t *testing.T) {
-	hasPython3(t)
+	requirePython3(t)
 	closeWhen := func(t *testing.T, reached func(v *Venv) bool) {
 		t.Helper()
 		v, err := New(Config{Sources: []string{slowSource}})
@@ -1698,8 +1409,7 @@ func TestClose_DuringStart(t *testing.T) {
 // dies, even with a call still running.
 func TestWorker_ExitsOnEOF(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"import time\ndef nap(args): time.sleep(60)\n"}})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	callID, err := v.Call(ctx, "nap", nil)
 	if err != nil {
 		t.Fatalf("Call: %v", err)
@@ -1718,8 +1428,7 @@ func TestCall_UnprintableError(t *testing.T) {
         raise RuntimeError("no")
 def boom(args): raise Mute()
 `}})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	err := v.CallAndAwait(ctx, "boom", nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "Mute") {
 		t.Errorf("boom = %v, want it to fail with Mute", err)
@@ -1731,11 +1440,7 @@ func TestNew_DefaultLogger(t *testing.T) {
 	var buf bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&buf)
-	v, err := New(Config{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
+	v := newVenv(t, Config{})
 	v.dispatch(nil, &inboundFrame{Type: frameError, ErrorType: "ProtocolError", ErrorMessage: "bad frame"})
 	want := `ERROR pyvenv: worker reported error errorType="ProtocolError" errorMessage="bad frame"`
 	if !strings.Contains(buf.String(), want) {
@@ -1765,8 +1470,7 @@ def last(args):
 	if err := v.worker.out.push(frame); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	var out int
 	if err := v.CallAndAwait(ctx, "last", nil, &out); err != nil || out != 7 {
 		t.Errorf("last = %d, %v, want 7", out, err)
@@ -1782,8 +1486,7 @@ def last(args):
 // TestCall_WholeFloats asserts a whole Python float that a Go integer can hold arrives with its exact value.
 func TestCall_WholeFloats(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"def floats(args): return [float(2**60), float(-2**63), float(2**53), 6 / 2]\n"}})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	var out []int64
 	if err := v.CallAndAwait(ctx, "floats", nil, &out); err != nil {
 		t.Fatalf("floats: %v", err)
@@ -1801,8 +1504,7 @@ def ok(args): return 7
 def nap(args): time.sleep(60)
 def die(args): os._exit(1)
 `}})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 30*time.Second)
 	finished, err := v.Call(ctx, "ok", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1864,8 +1566,7 @@ def boom(args):
     raise ValueError("expected")  # the raising line
 `,
 	}})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	var out []any
 	if err := v.CallAndAwait(ctx, "roundtrip", nil, &out); err != nil {
 		t.Fatalf("roundtrip: %v", err)
@@ -1889,16 +1590,12 @@ func TestLivenessCallback_Order(t *testing.T) {
 	const transitions = 1000
 	var seen []int // not guarded: the race detector would tell if deliveries overlap
 	done := make(chan struct{})
-	v, err := New(Config{LivenessCallback: func(state State, err error) {
+	v := newVenv(t, Config{LivenessCallback: func(state State, err error) {
 		seen = append(seen, int(state))
 		if len(seen) == transitions {
 			close(done)
 		}
 	}})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
 	for i := range transitions {
 		v.fireLiveness(State(i), nil)
 	}
@@ -1916,7 +1613,7 @@ func TestLivenessCallback_Order(t *testing.T) {
 
 // TestLivenessCallback_Restart asserts the callback can restart a worker that died, as the README suggests.
 func TestLivenessCallback_Restart(t *testing.T) {
-	hasPython3(t)
+	requirePython3(t)
 	states := make(chan State, 10)
 	var v *Venv
 	v, err := New(Config{
@@ -1934,8 +1631,7 @@ func TestLivenessCallback_Restart(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer v.Close(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 60*time.Second)
 	if err := v.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -1966,8 +1662,7 @@ func TestWaitLoop_PriorWorker(t *testing.T) {
 	if !v.Ready() {
 		t.Error("Ready = false after a prior worker exited")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 10*time.Second)
 	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
 		t.Errorf("ok = %v, want nil", err)
 	}
@@ -1975,20 +1670,15 @@ func TestWaitLoop_PriorWorker(t *testing.T) {
 
 // TestStart_RequirementsNotLogged asserts the log doesn't have the requirements, whose URLs can hold credentials.
 func TestStart_RequirementsNotLogged(t *testing.T) {
-	hasPython3(t)
+	requirePython3(t)
 	t.Setenv("PIP_NO_INDEX", "1")
 	t.Setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
 	var buf bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&buf)
-	v, err := New(Config{Requirements: []string{"--index-url=https://user:hunter2@localhost/simple", "no-such-package-of-pyvenv"}})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	err = v.Start(ctx)
+	v := newVenv(t, Config{Requirements: []string{"--index-url=https://user:hunter2@localhost/simple", "no-such-package-of-pyvenv"}})
+	ctx := testCtx(t, 60*time.Second)
+	err := v.Start(ctx)
 	if err == nil || strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("Start = %v, want a failure that doesn't have the credentials", err)
 	}
@@ -2022,20 +1712,15 @@ def ok(args): return 7
 
 // TestStart_WaitHonorsCtx asserts a Start that waits for another one to finish returns when its own ctx ends.
 func TestStart_WaitHonorsCtx(t *testing.T) {
-	hasPython3(t)
-	v, err := New(Config{Sources: []string{"import time\ntime.sleep(30)\n"}})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
+	requirePython3(t)
+	v := newVenv(t, Config{Sources: []string{"import time\ntime.sleep(30)\n"}})
 	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelFirst()
 	first := make(chan error, 1)
 	go func() { first <- v.Start(firstCtx) }()
 	time.Sleep(200 * time.Millisecond) // let the first one begin
 
-	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
-	defer cancel()
+	ctx := testCtx(t, 75*time.Millisecond)
 	began := time.Now()
 	if err := v.Start(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("second Start = %v, want DeadlineExceeded", err)
@@ -2049,14 +1734,9 @@ func TestStart_WaitHonorsCtx(t *testing.T) {
 
 // TestWorker_ExitsOnEOFWhileLoading asserts the worker exits when its stdin closes while the sources are loading.
 func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
-	hasPython3(t)
-	v, err := New(Config{Sources: []string{slowSource}})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer v.Close(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	requirePython3(t)
+	v := newVenv(t, Config{Sources: []string{slowSource}})
+	ctx := testCtx(t, 15*time.Second)
 	started := make(chan error, 1)
 	go func() { started <- v.Start(ctx) }()
 	for !loadingSources(v) && ctx.Err() == nil {
@@ -2104,8 +1784,7 @@ func TestClose_DropsResults(t *testing.T) {
 // TestCall_UndecodableArgs asserts args that Go encodes but Python refuses to decode fail only their own call.
 func TestCall_UndecodableArgs(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"def ok(args): return 7\n"}})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 20*time.Second)
 	var nested any
 	for range 9000 {
 		nested = []any{nested}
@@ -2140,8 +1819,7 @@ func TestClose_Concurrent(t *testing.T) {
 	for !v.closed.Load() {
 		time.Sleep(time.Millisecond)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
+	ctx := testCtx(t, 50*time.Millisecond)
 	if err := v.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("second Close = %v while the first is in progress, want DeadlineExceeded", err)
 	}
