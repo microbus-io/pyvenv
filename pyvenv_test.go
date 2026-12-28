@@ -2147,6 +2147,11 @@ func TestClose_Concurrent(t *testing.T) {
 	if err := errors.Join(<-first, <-second); err != nil {
 		t.Errorf("Close: %v", err)
 	}
+	for range 50 {
+		if err := v.Close(ctx); err != nil { // its ctx has ended by now
+			t.Fatalf("Close of a closed Venv = %v, want nil", err)
+		}
+	}
 	if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
 		t.Errorf("BaseDir after Close: %v, want it removed", err)
 	}

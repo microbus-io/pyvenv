@@ -1070,6 +1070,12 @@ func (v *Venv) Close(ctx context.Context) error {
 		case <-v.closeDone:
 			return nil
 		case <-ctx.Done():
+		}
+		// Both can be ready, in which case the Venv is closed
+		select {
+		case <-v.closeDone:
+			return nil
+		default:
 			return ctx.Err()
 		}
 	}
