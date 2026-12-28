@@ -138,6 +138,31 @@ def _err_payload(e):
     }
 
 
+_pid = None  # of the worker, which tells it from a child that Python code forks
+
+
+def run_user_code(func, *args):
+    """Calls func, and doesn't return in a child that it forked.
+
+    Such a child has a copy of what its parent is doing, but must not respond for it, so it ends here, with the exit
+    status that it would have as a script.
+    """
+    try:
+        result = func(*args)
+    except BaseException as e:
+        if os.getpid() == _pid:
+            raise
+        status = 1
+        if isinstance(e, SystemExit):
+            status = e.code if isinstance(e.code, int) else int(e.code is not None)
+        else:
+            traceback.print_exc()
+        os._exit(status & 0xFF)
+    if os.getpid() != _pid:
+        os._exit(0)
+    return result
+
+
 def handle_define(sources):
     try:
         for i, code in enumerate(sources):
@@ -145,7 +170,7 @@ def handle_define(sources):
             # tell them apart. The cache entry gives tracebacks the text of the lines.
             filename = "<Sources[%d]>" % i
             linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
-            exec(compile(code, filename, "exec", dont_inherit=True), GLOBALS)
+            run_user_code(exec, compile(code, filename, "exec", dont_inherit=True), GLOBALS)
         write_frame({"type": "ready", "ok": True})
     except BaseException as e:  # including SystemExit, which would end the worker
         write_frame({"type": "ready", "ok": False, **_err_payload(e)})
@@ -155,33 +180,15 @@ def fail_call(call_id, e):
     write_frame({"type": "call_done", "callID": call_id, "ok": False, **_err_payload(e)})
 
 
-_pid = None  # of the worker, which tells it from a child that Python code forks
-
-
-def exit_fork(e=None):
-    # A forked child that returns or raises gets here with a copy of its parent's call, which is not its to respond to
-    status = 0
-    if isinstance(e, SystemExit):
-        status = e.code if isinstance(e.code, int) else int(e.code is not None)
-    elif e is not None:
-        traceback.print_exc()
-        status = 1
-    os._exit(status & 0xFF)
-
-
 def run_call(call_id, func_name, args):
     try:
         func = GLOBALS.get(func_name)
         if func is None:
             raise NameError("function %r not defined" % func_name)
-        result = func(args)
-        if os.getpid() != _pid:
-            exit_fork()
+        result = run_user_code(func, args)
         # The result goes last, so that the Go side knows the callID if it can't decode the result.
         write_frame({"type": "call_done", "callID": call_id, "ok": True, "result": result})
     except BaseException as e:  # including SystemExit
-        if os.getpid() != _pid:
-            exit_fork(e)
         try:
             fail_call(call_id, e)
         except BaseException:

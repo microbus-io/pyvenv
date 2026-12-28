@@ -2187,3 +2187,21 @@ func TestStart_InUseWithMetaDeleted(t *testing.T) {
 		t.Errorf("Start of a second = %v, want ErrInUse", err)
 	}
 }
+
+// TestSources_Fork asserts a child that the sources fork as they load can't respond for its parent.
+func TestSources_Fork(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import os
+pid = os.fork()
+if pid == 0:
+    raise ValueError("child")
+raised = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+`, `pid = os.fork()
+if pid:
+    loaded = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+def statuses(args): return [raised, loaded]
+`}})
+	var out []int
+	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "statuses", nil, &out); err != nil || !reflect.DeepEqual(out, []int{1, 0}) {
+		t.Errorf("statuses of the children = %v, %v, want [1 0]", out, err)
+	}
+}
