@@ -111,7 +111,9 @@ const (
 
 // LivenessCallback is invoked on async lifecycle transitions. The module invokes the callback
 // from a goroutine it owns; do not block. A single Venv may invoke its callback multiple times
-// across its lifetime (Ready then Died then Ready after a successful Start retry).
+// across its lifetime (Ready then Died then Ready after a successful Start retry). Transitions are
+// delivered one at a time in the order they happened, so a callback that blocks holds up the next. It
+// may call Start or Close.
 type LivenessCallback func(state State, err error)
 
 // Logger is the destination for diagnostic logs (subprocess lifecycle, pip output, worker
@@ -200,6 +202,10 @@ type Venv struct {
 
 	// stopCleanup is closed by Close to terminate the TTL-eviction goroutine. nil before Start.
 	stopCleanup chan struct{}
+
+	// livenessQueue holds the transitions that the LivenessCallback is yet to return from.
+	livenessMu    sync.Mutex
+	livenessQueue []func()
 
 	closed atomic.Bool
 
@@ -520,8 +526,8 @@ func (v *Venv) doStart(ctx context.Context) error {
 	default:
 	}
 	v.state = stateReady
-	v.mu.Unlock()
 	v.fireLiveness(StateReady, nil)
+	v.mu.Unlock()
 	return nil
 }
 
@@ -604,9 +610,8 @@ func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain 
 		}
 		close(opCh)
 	}
-	v.mu.Unlock()
-
 	v.fireLiveness(StateDied, diedErr)
+	v.mu.Unlock()
 }
 
 // dispatch routes a single received frame to the appropriate handler.
@@ -1107,15 +1112,34 @@ func (v *Venv) Close(ctx context.Context) error {
 	return nil
 }
 
-// fireLiveness invokes the LivenessCallback off the caller's goroutine to avoid blocking the
-// dispatch / wait loops on slow user code. The callback documentation states "do not block,"
-// but we still isolate it via a goroutine as defense in depth.
+// fireLiveness queues a transition for the LivenessCallback. The caller holds v.mu since it changed the
+// state, so that transitions are queued in the order they happened. One goroutine at a time delivers them, off
+// the caller's goroutine so that slow user code doesn't block the dispatch / wait loops.
 func (v *Venv) fireLiveness(state State, err error) {
 	cb := v.cfg.LivenessCallback
 	if cb == nil {
 		return
 	}
-	go cb(state, err)
+	v.livenessMu.Lock()
+	defer v.livenessMu.Unlock()
+	v.livenessQueue = append(v.livenessQueue, func() { cb(state, err) })
+	if len(v.livenessQueue) == 1 {
+		go v.deliverLiveness()
+	}
+}
+
+// deliverLiveness runs the queued callbacks in order until none is left. A callback stays in the queue while
+// it runs, which tells fireLiveness that a delivery is in progress.
+func (v *Venv) deliverLiveness() {
+	v.livenessMu.Lock()
+	defer v.livenessMu.Unlock()
+	for len(v.livenessQueue) > 0 {
+		deliver := v.livenessQueue[0]
+		v.livenessMu.Unlock()
+		deliver()
+		v.livenessMu.Lock()
+		v.livenessQueue = v.livenessQueue[1:]
+	}
 }
 
 func (v *Venv) logInfo(ctx context.Context, msg string, kv ...any) {

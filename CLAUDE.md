@@ -115,6 +115,10 @@ once, rather than when its ctx ends. Whichever path runs first — Start
 returning an error, or waitLoop observing the exit — wins; the other path sees a non-Ready
 state and stays quiet.
 
+Transitions are queued under `mu`, along with the state change, and delivered by one goroutine at a
+time. With a goroutine for each, `StateDied` could overtake `StateReady`, and a consumer would end
+up believing that a dead worker is ready.
+
 This keeps the contract clean: "if you got `StateReady`, you may later get `StateDied`. If
 you didn't, you won't." The microservice consuming this callback can write a simple
 sub-activation / recovery loop without bookkeeping for the never-ready case.

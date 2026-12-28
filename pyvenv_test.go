@@ -1875,3 +1875,73 @@ def boom(args):
 		}
 	}
 }
+
+// TestLivenessCallback_Order asserts transitions are delivered one at a time in the order they happened.
+func TestLivenessCallback_Order(t *testing.T) {
+	const transitions = 1000
+	var seen []int // not guarded: the race detector would tell if deliveries overlap
+	done := make(chan struct{})
+	v, err := New(Config{LivenessCallback: func(state State, err error) {
+		seen = append(seen, int(state))
+		if len(seen) == transitions {
+			close(done)
+		}
+	}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	for i := range transitions {
+		v.fireLiveness(State(i), nil)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("not all transitions were delivered")
+	}
+	for i, state := range seen {
+		if state != i {
+			t.Fatalf("transition %d was delivered as number %d", state, i)
+		}
+	}
+}
+
+// TestLivenessCallback_Restart asserts the callback can restart a worker that died, as the README suggests.
+func TestLivenessCallback_Restart(t *testing.T) {
+	hasPython3(t)
+	states := make(chan State, 10)
+	var v *Venv
+	v, err := New(Config{
+		Sources: []string{"import os\ndef die(args): os._exit(1)\n"},
+		LivenessCallback: func(state State, err error) {
+			states <- state
+			if state == StateDied {
+				if err := v.Start(context.Background()); err != nil {
+					t.Errorf("Start in the callback: %v", err)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+		t.Fatalf("die = %v, want ErrDied", err)
+	}
+	for i, want := range []State{StateReady, StateDied, StateReady} {
+		select {
+		case got := <-states:
+			if got != want {
+				t.Fatalf("transition %d = %v, want %v", i, got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("transition %d was not delivered", i)
+		}
+	}
+}

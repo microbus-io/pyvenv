@@ -145,6 +145,8 @@ v, _ := pyvenv.New(pyvenv.Config{
 - `StateReady` after a successful `Start`.
 - `StateDied` when the subprocess exits unexpectedly (not when `Close` killed it).
 
+Transitions are delivered one at a time, in the order they happened. The callback may call `Start` or `Close`.
+
 `Start` failures surface as the synchronous error from `Start` — no callback for the never-ready case.
 
 ## Wire protocol
