@@ -169,7 +169,8 @@ The cost: callers do ~5 lines of file-reading boilerplate. Acceptable.
 
 `normalizeFloats` walks the result's tokens and rewrites a number with a fraction or an exponent as Go writes a
 `float64`, since `Unmarshal` refuses `3.0` for an integer and Python writes `6 / 2` as `3.0`. Integer literals pass
-verbatim.
+verbatim. A whole float below 2^64 is written with all of its digits, since the shortest form that round-trips to the
+float, `1152921504606847000` for 2^60, is a different integer.
 
 A Python dict such as `{1: "a", "1": "b"}` is written with a duplicate name. Allowing duplicates in the caller's
 `Unmarshal` is not enough, since v2 merges the values of a repeated name when they are objects. `normalizeFloats`

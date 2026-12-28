@@ -1770,3 +1770,17 @@ def last(args):
 		t.Errorf("TailStdErr after death = %q, want it to contain the last words", tail)
 	}
 }
+
+// TestCall_WholeFloats asserts a whole Python float that a Go integer can hold arrives with its exact value.
+func TestCall_WholeFloats(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"def floats(args): return [float(2**60), float(-2**63), float(2**53), 6 / 2]\n"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out []int64
+	if err := v.CallAndAwait(ctx, "floats", nil, &out); err != nil {
+		t.Fatalf("floats: %v", err)
+	}
+	if want := []int64{1 << 60, -1 << 63, 1 << 53, 3}; !reflect.DeepEqual(out, want) {
+		t.Errorf("floats = %v, want %v", out, want)
+	}
+}

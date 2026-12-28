@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"sync"
 )
@@ -160,6 +161,7 @@ func readFrames(r io.Reader, onFrame func(*inboundFrame)) error {
 
 // normalizeFloats rewrites the number literals with a fraction or an exponent in a JSON value as Go
 // writes a float64, so that a Python 3.0 becomes 3 and can still be unmarshaled into a Go integer field.
+// A whole number within the range of the Go integers is written with its exact digits.
 // Integer literals are left verbatim, as is a literal beyond the range of a float64. An empty value is
 // null. When an object repeats a name, as Python writes {1: "a", "1": "b"}, only the last value is kept.
 func normalizeFloats(value jsontext.Value) (jsontext.Value, error) {
@@ -194,6 +196,15 @@ func rewriteFloats(value jsontext.Value) (jsontext.Value, error) {
 			raw := tok.String()
 			if bytes.ContainsAny([]byte(raw), ".eE") {
 				f, err := strconv.ParseFloat(raw, 64)
+				if err == nil && f == math.Trunc(f) && math.Abs(f) < 1<<64 {
+					// All the digits: the shortest form that Float writes ends in zeros beyond 2^53, which
+					// is the same float64 but another integer
+					err = enc.WriteValue(strconv.AppendFloat(nil, f, 'f', 0, 64))
+					if err != nil {
+						return nil, err
+					}
+					continue
+				}
 				if err == nil {
 					tok = jsontext.Float(f)
 				}
