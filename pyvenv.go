@@ -221,7 +221,7 @@ type callResult struct {
 }
 
 // callEntry tracks one in-flight or completed Call. done is closed when result has been
-// populated (by completeCall, or by a sentinel teardown path); Await/Result block on done.
+// populated, by the worker's response, its death or Close; Await/Result block on done.
 // A successful Await consumes the entry by removing it from the calls map under pendingMu;
 // subsequent Awaits on the same callID return ErrUnknown.
 type callEntry struct {

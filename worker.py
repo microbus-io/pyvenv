@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pyvenv worker. Reads length-prefixed JSON frames on stdin, dispatches
-# `define` and `call` frames to a ThreadPoolExecutor, writes response
-# frames on stdout under a lock.
+# pyvenv worker. Reads length-prefixed JSON frames on stdin, loads the
+# sources of the `define` frame, runs each `call` frame on a
+# ThreadPoolExecutor, and writes response frames on stdout under a lock.
 
 import argparse
 import json
