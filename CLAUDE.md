@@ -210,9 +210,12 @@ The cost: a few file handles per Venv. Trivial.
 
 - **`pendingMu`** guards the `pendingCalls` map. Insertion (before write) and deletion
   (after receive or ctx-done) happen under the lock.
-- **`stdinMu`** wraps each frame write so the (4-byte header, body) pair stays atomic on the
-  wire. Without it, two concurrent writes would interleave their headers and bodies and the
-  Python side would see corrupted frames.
+- **`frameQueue`** holds the frames on their way to one worker, and a single goroutine writes them, so
+  frames never interleave on the wire. `Call` must not write to the pipe itself: the worker can't
+  read while Python code holds the GIL, so once the pipe is full a write blocks, whatever the
+  caller's ctx. The queue is unbounded, as is the executor's queue in Python that it feeds. It is
+  closed before the pending calls are failed, by `waitLoop` and by `Close`, so a concurrent `Call`
+  either has its entry failed with the others or gets the error from `push`.
 - **`mu`** guards the state field and the subprocess handles (`cmd`, `stdin`, `stdoutRW`,
   `stderrRW`).
 

@@ -1615,3 +1615,28 @@ def flood(args):
 		}
 	}
 }
+
+// TestCall_RacesClose asserts calls made while the Venv closes either complete or return ErrClosed.
+func TestCall_RacesClose(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"def one(args): return 1\n"}})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			for {
+				err := v.CallAndAwait(ctx, "one", nil, nil)
+				if err == nil {
+					continue
+				}
+				if !errors.Is(err, ErrClosed) {
+					t.Errorf("CallAndAwait = %v, want ErrClosed", err)
+				}
+				return
+			}
+		})
+	}
+	time.Sleep(20 * time.Millisecond)
+	_ = v.Close(context.Background())
+	wg.Wait()
+}

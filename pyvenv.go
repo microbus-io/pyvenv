@@ -179,7 +179,7 @@ type Venv struct {
 	state    venvState
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
-	stdinMu  sync.Mutex
+	out      *frameQueue // frames on their way to the current worker; closed when it exits
 	stdoutRW *ringWriter
 	stderrRW *ringWriter
 
@@ -420,9 +420,11 @@ func (v *Venv) doStart(ctx context.Context) error {
 		return fmt.Errorf("start worker: %w", err)
 	}
 
+	out := newFrameQueue()
 	v.mu.Lock()
 	v.cmd = cmd
 	v.stdin = stdin
+	v.out = out
 	stdoutRW := v.stdoutRW
 	stderrRW := v.stderrRW
 	v.mu.Unlock()
@@ -451,7 +453,13 @@ func (v *Venv) doStart(ctx context.Context) error {
 	}()
 	go v.readLoop(stdout)
 	exit := &workerExit{done: make(chan struct{})}
-	go v.waitLoop(cmd, exit)
+	go v.waitLoop(cmd, exit, out)
+	go func() {
+		if err := out.writeTo(stdin); err != nil {
+			// The worker is gone or going. waitLoop fails its calls.
+			out.close(fmt.Errorf("%w: %v", ErrDied, err))
+		}
+	}()
 
 	// abandon kills the partially-started worker and waits for it to exit, so that none of it is left
 	// to interfere with the worker of a retry.
@@ -469,7 +477,7 @@ func (v *Venv) doStart(ctx context.Context) error {
 
 	// Load embedded sources via one Define frame.
 	if joined := strings.Join(v.cfg.Sources, "\n"); joined != "" {
-		if err := v.define(ctx, joined, exit); err != nil {
+		if err := v.define(ctx, joined, out, exit); err != nil {
 			abandon()
 			return fmt.Errorf("define sources: %w", err)
 		}
@@ -500,13 +508,15 @@ func (v *Venv) readLoop(r io.Reader) {
 // before Ready is treated as a Start failure and surfaces via Start's return error rather
 // than via the liveness callback (no point telling the caller "it died" when they were
 // never told "it was ready").
-func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit) {
+func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue) {
 	diedErr := ErrDied
 	if waitErr := cmd.Wait(); waitErr != nil {
 		diedErr = fmt.Errorf("%w: %v", ErrDied, waitErr)
 	}
 	exit.err = diedErr
 	close(exit.done)
+	// Closed before the pending calls are failed below, so that a Call either is among them or gets an error.
+	out.close(diedErr)
 	v.mu.Lock()
 	if v.state != stateReady {
 		v.mu.Unlock()
@@ -602,7 +612,7 @@ func (v *Venv) waitReady(ctx context.Context, exit *workerExit) error {
 
 // define sends one define frame carrying the concatenated Python source and waits for the
 // matching op_done frame. It returns early if the worker exits.
-func (v *Venv) define(ctx context.Context, code string, exit *workerExit) error {
+func (v *Venv) define(ctx context.Context, code string, out *frameQueue, exit *workerExit) error {
 	opID := randID()
 	ch := make(chan opResult, 1)
 
@@ -611,11 +621,14 @@ func (v *Venv) define(ctx context.Context, code string, exit *workerExit) error 
 	v.pendingOpCh = ch
 	v.pendingMu.Unlock()
 
-	err := v.writeFrame(map[string]any{
+	frame, err := encodeFrame(map[string]any{
 		"type": frameDefine,
 		"opID": opID,
 		"code": code,
 	})
+	if err == nil {
+		err = out.push(frame)
+	}
 	if err != nil {
 		v.pendingMu.Lock()
 		v.pendingOp = ""
@@ -660,7 +673,7 @@ func (v *Venv) completeOp(opID string, res opResult) {
 // Call asynchronously invokes a named Python function with the given JSON-marshaled args.
 // Returns a callID that the caller passes to [Venv.Await] or [Venv.Result] to retrieve the
 // result. Call does not block on Python execution; it validates state, registers the call,
-// writes one frame, and returns.
+// queues one frame for the worker, and returns. It does not consult ctx.
 //
 // The Python work runs to completion in the worker regardless of whether the caller's ctx
 // expires before Await returns. A subsequent Await(callID) — including one from a separate
@@ -675,6 +688,7 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 	}
 	v.mu.Lock()
 	state := v.state
+	out := v.out
 	v.mu.Unlock()
 	switch state {
 	case stateInit, stateStarting:
@@ -686,6 +700,15 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 	}
 
 	callID = randID()
+	frame, err := encodeFrame(map[string]any{
+		"type":   frameCall,
+		"callID": callID,
+		"func":   funcName,
+		"args":   args,
+	})
+	if err != nil {
+		return "", err
+	}
 	entry := &callEntry{
 		funcName: funcName,
 		done:     make(chan struct{}),
@@ -694,12 +717,7 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 	v.calls[callID] = entry
 	v.pendingMu.Unlock()
 
-	err = v.writeFrame(map[string]any{
-		"type":   frameCall,
-		"callID": callID,
-		"func":   funcName,
-		"args":   args,
-	})
+	err = out.push(frame)
 	if err != nil {
 		v.pendingMu.Lock()
 		delete(v.calls, callID)
@@ -908,17 +926,6 @@ func (v *Venv) cleanupLoop(stop <-chan struct{}, ttl time.Duration) {
 	}
 }
 
-// writeFrame serializes a frame on the subprocess's stdin under stdinMu so concurrent writes
-// don't interleave their header+body pairs on the wire.
-func (v *Venv) writeFrame(obj map[string]any) error {
-	v.stdinMu.Lock()
-	defer v.stdinMu.Unlock()
-	if v.stdin == nil {
-		return ErrNotReady
-	}
-	return writeFrame(v.stdin, obj)
-}
-
 // Ready reports whether the worker is up and accepting Call.
 func (v *Venv) Ready() bool {
 	v.mu.Lock()
@@ -959,6 +966,7 @@ func (v *Venv) Close(ctx context.Context) error {
 	v.state = stateClosed
 	cmd := v.cmd
 	stdin := v.stdin
+	out := v.out
 	stdoutRW := v.stdoutRW
 	stderrRW := v.stderrRW
 	stopCleanup := v.stopCleanup
@@ -972,6 +980,9 @@ func (v *Venv) Close(ctx context.Context) error {
 
 	if stopCleanup != nil {
 		close(stopCleanup)
+	}
+	if out != nil {
+		out.close(ErrClosed)
 	}
 	if stdin != nil {
 		_ = stdin.Close()

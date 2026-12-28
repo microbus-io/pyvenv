@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"sync"
 )
 
 // Frame types crossing the bridge. Mirrored in worker.py.
@@ -39,22 +40,79 @@ const (
 	frameError    = "error"
 )
 
-// writeFrame encodes obj as one length-prefixed JSON frame on w. The caller is responsible for
-// serializing concurrent writes so the (4-byte header, body) pair stays atomic on the wire.
-func writeFrame(w io.Writer, obj map[string]any) error {
+// encodeFrame encodes obj as one length-prefixed JSON frame.
+func encodeFrame(obj map[string]any) ([]byte, error) {
 	body, err := json.Marshal(obj, jsonv1.FormatDurationAsNano(true))
 	if err != nil {
-		return fmt.Errorf("marshal frame: %w", err)
+		return nil, fmt.Errorf("marshal frame: %w", err)
 	}
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(body)))
-	if _, err := w.Write(header[:]); err != nil {
-		return fmt.Errorf("write frame header: %w", err)
+	frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(body)), uint32(len(body)))
+	return append(frame, body...), nil
+}
+
+// frameQueue holds the frames on their way to one worker. A single goroutine writes them out, so pushing
+// a frame never waits for the worker to read, which it can't do while Python code holds the GIL, and
+// frames never interleave on the wire.
+type frameQueue struct {
+	mu     sync.Mutex
+	frames [][]byte
+	err    error         // set by close, and returned by push from then on
+	wake   chan struct{} // capacity 1
+}
+
+func newFrameQueue() *frameQueue {
+	return &frameQueue{wake: make(chan struct{}, 1)}
+}
+
+// push queues a frame, or returns the error that the queue was closed with.
+func (q *frameQueue) push(frame []byte) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.err != nil {
+		return q.err
 	}
-	if _, err := w.Write(body); err != nil {
-		return fmt.Errorf("write frame body: %w", err)
-	}
+	q.frames = append(q.frames, frame)
+	q.signal()
 	return nil
+}
+
+// close drops the queued frames and makes push return err. Only the first close counts.
+func (q *frameQueue) close(err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.err == nil {
+		q.err = err
+	}
+	q.frames = nil
+	q.signal()
+}
+
+func (q *frameQueue) signal() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// writeTo writes the frames to w as they are queued, until the queue is closed or a write fails.
+func (q *frameQueue) writeTo(w io.Writer) error {
+	for {
+		q.mu.Lock()
+		frames, closed := q.frames, q.err != nil
+		q.frames = nil
+		q.mu.Unlock()
+		if closed {
+			return nil
+		}
+		for _, frame := range frames {
+			if _, err := w.Write(frame); err != nil {
+				return fmt.Errorf("write frame: %w", err)
+			}
+		}
+		if len(frames) == 0 {
+			<-q.wake
+		}
+	}
 }
 
 // inboundFrame is a frame the worker sends. The result stays as the worker wrote it, so that integers
