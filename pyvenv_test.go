@@ -1964,3 +1964,27 @@ func TestWaitLoop_PriorWorker(t *testing.T) {
 		t.Errorf("ok = %v, want nil", err)
 	}
 }
+
+// TestStart_RequirementsNotLogged asserts the log doesn't have the requirements, whose URLs can hold credentials.
+func TestStart_RequirementsNotLogged(t *testing.T) {
+	hasPython3(t)
+	t.Setenv("PIP_NO_INDEX", "1")
+	t.Setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	v, err := New(Config{Requirements: []string{"--index-url=https://user:hunter2@localhost/simple", "no-such-package-of-pyvenv"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	err = v.Start(ctx)
+	if err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("Start = %v, want a failure that doesn't have the credentials", err)
+	}
+	if out := buf.String(); !strings.Contains(out, "pip install") || strings.Contains(out, "hunter2") {
+		t.Errorf("log = %q, want it to mention pip install without the credentials", out)
+	}
+}

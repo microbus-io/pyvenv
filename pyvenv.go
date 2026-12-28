@@ -396,7 +396,8 @@ func (v *Venv) doStart(ctx context.Context) error {
 		want := strings.Join(v.cfg.Requirements, "\n")
 		got, _ := os.ReadFile(requirementsPath)
 		if string(got) != want {
-			v.logInfo(ctx, "pip install", "packages", v.cfg.Requirements)
+			// Only their number, since a requirement can be a URL with credentials in it
+			v.logInfo(ctx, "pip install", "packages", len(v.cfg.Requirements))
 			// An install that fails can leave the venv changed, so the marker no longer describes it
 			_ = os.Remove(requirementsPath)
 			args := append([]string{"install"}, v.cfg.Requirements...)
