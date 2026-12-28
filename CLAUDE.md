@@ -326,7 +326,9 @@ delivered even when ctx has no time left.
 
 - **The worker ends with `os._exit`, so `atexit` handlers don't run.** It does so when its stdin
   closes, which is how it learns that the Go program is gone. A normal exit joins the executor's
-  threads, so a call that never ends would keep an orphaned worker running forever. `Close` kills
+  threads, so a call that never ends would keep an orphaned worker running forever. A thread of its
+  own reads stdin, so that the worker notices even while the sources are loading. They load on the
+  main thread, not the other way around, since some imports only work there. `Close` kills
   the worker anyway, so handlers could not be relied on before either.
 
 - **`Start` does not pre-warm the worker for tests.** Each test that spins up a `Venv` pays

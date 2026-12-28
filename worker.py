@@ -20,6 +20,7 @@ import argparse
 import json
 import linecache
 import os
+import queue
 import signal
 import struct
 import sys
@@ -74,6 +75,20 @@ def read_frame():
             return None
         body += chunk
     return json.loads(body)
+
+
+def read_loop(frames):
+    # Runs on a thread of its own, so that the worker exits as soon as the Go program is gone, even while
+    # the main thread is loading sources. A normal exit would wait for the running calls, which may never end.
+    try:
+        while True:
+            frame = read_frame()
+            if frame is None:
+                os._exit(0)
+            frames.put(frame)
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)
 
 
 def _attempt(describe, fallback):
@@ -145,13 +160,16 @@ def main():
 
     executor = ThreadPoolExecutor(max_workers=opts.max_workers)
 
+    # The main thread handles the frames, so that the sources load on it: some libraries require that of
+    # their import, such as to set a signal handler.
+    frames = queue.SimpleQueue()
+    threading.Thread(target=read_loop, args=(frames,), daemon=True).start()
+
     write_frame({"type": "ready"})
 
     try:
         while True:
-            frame = read_frame()
-            if frame is None:
-                break
+            frame = frames.get()
             t = frame.get("type")
             if t == "define":
                 handle_define(frame.get("opID"), frame.get("sources") or [])
@@ -168,8 +186,6 @@ def main():
     except BaseException:
         traceback.print_exc()
         os._exit(1)
-    # The Go side is gone. A normal exit would wait for the running calls, which may never end.
-    os._exit(0)
 
 
 if __name__ == "__main__":

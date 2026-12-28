@@ -2038,3 +2038,35 @@ func TestStart_WaitHonorsCtx(t *testing.T) {
 	cancelFirst()
 	<-first
 }
+
+// TestWorker_ExitsOnEOFWhileLoading asserts the worker exits when its stdin closes while the sources are loading.
+func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
+	hasPython3(t)
+	v, err := New(Config{Sources: []string{"import time\ntime.sleep(60)\n"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- v.Start(ctx) }()
+	for loading := false; !loading && ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
+		v.pendingMu.Lock()
+		loading = v.pendingOp != ""
+		v.pendingMu.Unlock()
+	}
+	time.Sleep(300 * time.Millisecond) // let the worker begin
+	v.mu.Lock()
+	stdin := v.stdin
+	v.mu.Unlock()
+	_ = stdin.Close()
+	if err := <-started; !errors.Is(err, ErrDied) {
+		t.Errorf("Start = %v, want ErrDied", err)
+	}
+}
+
+// TestSources_MainThread asserts the sources load on Python's main thread, which some libraries require.
+func TestSources_MainThread(t *testing.T) {
+	startVenv(t, Config{Sources: []string{"import threading\nassert threading.current_thread() is threading.main_thread()\n"}})
+}
