@@ -30,6 +30,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2224,6 +2225,39 @@ def fork(day): return Forking(2026, 1, day)
 		var out string
 		if err := v.CallAndAwait(ctx, "fork", day, &out); err != nil || out != want {
 			t.Errorf("fork on day %d = %q, %v, want %q", day, out, err, want)
+		}
+	}
+}
+
+// TestResult_Competing asserts exactly one of the competing readers of a result is told that it is done.
+func TestResult_Competing(t *testing.T) {
+	v := newVenv(t, Config{})
+	ctx := testCtx(t, 30*time.Second)
+	for range 500 {
+		v.pendingMu.Lock()
+		v.calls["a"] = &callEntry{done: make(chan struct{})}
+		v.pendingMu.Unlock()
+		v.dispatch(nil, &inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+		var delivered atomic.Int32
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				read := v.Result
+				if i%2 == 0 {
+					read = v.Poll
+				}
+				done, err := read(ctx, "a", nil)
+				if done {
+					delivered.Add(1)
+				}
+				if done != (err == nil) || (err != nil && !errors.Is(err, ErrUnknown)) {
+					t.Errorf("reader got %v, %v, want true, nil or false, ErrUnknown", done, err)
+				}
+			})
+		}
+		wg.Wait()
+		if n := delivered.Load(); n != 1 || t.Failed() {
+			t.Fatalf("%d readers were told that the call is done, want 1", n)
 		}
 	}
 }

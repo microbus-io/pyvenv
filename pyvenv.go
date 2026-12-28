@@ -575,7 +575,7 @@ func (v *Venv) wait(ctx context.Context, window <-chan time.Time, callID string,
 	if !waitDone(ctx, window, entry.done) {
 		return false, ctx.Err()
 	}
-	return true, v.consume(callID, entry, result)
+	return v.consume(callID, entry, result)
 }
 
 // waitDone blocks until done is closed, window delivers, or ctx ends, and reports whether done is closed, even if
@@ -633,7 +633,7 @@ func (v *Venv) Result(ctx context.Context, callID string, result any) (ready boo
 	}
 	select {
 	case <-entry.done:
-		return true, v.consume(callID, entry, result)
+		return v.consume(callID, entry, result)
 	default:
 		return false, nil
 	}
@@ -684,31 +684,31 @@ func (v *Venv) CallAndAwait(ctx context.Context, funcName string, args, result a
 
 // consume removes the entry from the calls map and translates its result into an Await/Result return value.
 // Check and delete are atomic, so of two concurrent Awaits on the same callID exactly one gets the result;
-// the other sees the entry gone and returns [ErrUnknown].
-func (v *Venv) consume(callID string, entry *callEntry, result any) error {
+// the other sees the entry gone and gets false and [ErrUnknown].
+func (v *Venv) consume(callID string, entry *callEntry, result any) (done bool, err error) {
 	v.pendingMu.Lock()
 	_, stillThere := v.calls[callID]
 	delete(v.calls, callID)
 	v.pendingMu.Unlock()
 	if !stillThere {
-		return v.unknownErr()
+		return false, v.unknownErr()
 	}
 
 	res := entry.result
 	if res.err != nil {
-		return res.err
+		return true, res.err
 	}
 	if result == nil {
-		return nil
+		return true, nil
 	}
 	value, err := res.value, res.valueErr
 	if err == nil {
 		value, err = normalizeFloats(value)
 	}
 	if err != nil {
-		return fmt.Errorf("python call %s returned an invalid result: %w", entry.funcName, err)
+		return true, fmt.Errorf("python call %s returned an invalid result: %w", entry.funcName, err)
 	}
-	return json.Unmarshal(value, result, jsonv1.FormatDurationAsNano(true))
+	return true, json.Unmarshal(value, result, jsonv1.FormatDurationAsNano(true))
 }
 
 // completeCall is invoked by the dispatch goroutine when a call_done frame arrives. It stores
