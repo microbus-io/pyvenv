@@ -814,10 +814,16 @@ func (v *Venv) consume(callID string, entry *callEntry, result any) error {
 // to age out orphan results.
 func (v *Venv) completeCall(callID string, res callResult) {
 	v.pendingMu.Lock()
+	defer v.pendingMu.Unlock()
 	entry, ok := v.calls[callID]
-	v.pendingMu.Unlock()
 	if !ok {
 		return
+	}
+	select {
+	case <-entry.done:
+		// Close or the worker's death already failed this call while its frame was being read
+		return
+	default:
 	}
 	entry.result = res
 	entry.completedAt = time.Now()

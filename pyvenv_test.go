@@ -1367,3 +1367,44 @@ def outer(args):
 		}
 	}
 }
+
+// TestCompleteCall_AfterClose asserts a result that arrives after Close has failed its call is ignored,
+// rather than closing the call's channel a second time, which panics.
+func TestCompleteCall_AfterClose(t *testing.T) {
+	v, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	entry := &callEntry{funcName: "f", done: make(chan struct{})}
+	v.calls["a"] = entry
+	if err := v.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	v.dispatch(&inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+
+	if err := v.Await(context.Background(), "a", nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("Await = %v, want ErrClosed", err)
+	}
+}
+
+// TestCompleteCall_RacesClose asserts a result that arrives while Close is failing its call neither
+// panics nor races with it.
+func TestCompleteCall_RacesClose(t *testing.T) {
+	for range 200 {
+		v, err := New(Config{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		v.calls["a"] = &callEntry{funcName: "f", done: make(chan struct{})}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			v.dispatch(&inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+		})
+		_ = v.Close(context.Background())
+		wg.Wait()
+		if err := v.Await(context.Background(), "a", nil); err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatalf("Await = %v, want nil or ErrClosed", err)
+		}
+	}
+}
