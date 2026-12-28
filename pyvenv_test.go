@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"math"
 	"math/big"
@@ -90,9 +89,6 @@ func TestNew_Defaults(t *testing.T) {
 	}
 	if v.cfg.ResultCacheTTL != 15*time.Minute {
 		t.Errorf("ResultCacheTTL default = %v, want 15m", v.cfg.ResultCacheTTL)
-	}
-	if v.cfg.BaseDir == "" {
-		t.Error("BaseDir default = empty, want a temp dir")
 	}
 }
 
@@ -1154,32 +1150,6 @@ func TestCompleteCall_RacesClose(t *testing.T) {
 	}
 }
 
-// TestClose_BaseDir asserts Close removes the temp directory that New created but keeps one that the
-// caller set, whose venv a later Venv reuses.
-func TestClose_BaseDir(t *testing.T) {
-	v, err := New(Config{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	_ = v.Close(context.Background())
-	if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
-		t.Errorf("temp BaseDir after Close: %v, want it removed", err)
-	}
-
-	dir := t.TempDir()
-	venvCfg := filepath.Join(dir, "venv", "pyvenv.cfg")
-	_ = startVenv(t, Config{BaseDir: dir}).Close(context.Background())
-	before, err := os.Stat(venvCfg)
-	if err != nil {
-		t.Fatalf("venv after Close: %v, want it kept", err)
-	}
-	startVenv(t, Config{BaseDir: dir})
-	after, err := os.Stat(venvCfg)
-	if err != nil || !after.ModTime().Equal(before.ModTime()) {
-		t.Errorf("venv was created again rather than reused (err %v)", err)
-	}
-}
-
 // TestStart_WorkerExits asserts Start returns when the worker exits while loading the sources, rather than
 // waiting for ctx to end.
 func TestStart_WorkerExits(t *testing.T) {
@@ -1231,8 +1201,7 @@ exec sleep 30
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	err := v.Start(ctx)
 	cancel()
-	venvDir := filepath.Join(v.cfg.BaseDir, "venv")
-	if err == nil || !venvBinaryExists(venvDir) {
+	if err == nil || !venvBinaryExists(v.venvDir()) {
 		t.Fatalf("Start = %v, want it interrupted once the python binary exists", err)
 	}
 
@@ -1242,27 +1211,26 @@ exec sleep 30
 	if err := v.Start(ctx); err != nil {
 		t.Fatalf("Start after an interrupted one: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(venvDir, "bin", "pip")); err != nil {
+	if _, err := os.Stat(filepath.Join(v.venvDir(), "bin", "pip")); err != nil {
 		t.Errorf("pip after the second Start: %v", err)
 	}
 }
 
-// probeWheel makes a wheel of a package named pyvenvprobe, whose value function returns its major version, so that
-// pip has something to install offline.
-func probeWheel(t *testing.T, major int) string {
+// probeWheel makes a wheel of a package named pyvenvprobe, so that pip has something to install offline. Its VALUE is 1.
+func probeWheel(t *testing.T) string {
 	t.Helper()
 	t.Setenv("PIP_NO_INDEX", "1")
 	t.Setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
-	path := filepath.Join(t.TempDir(), fmt.Sprintf("pyvenvprobe-%d.0-py3-none-any.whl", major))
-	info := fmt.Sprintf("pyvenvprobe-%d.0.dist-info/", major)
+	path := filepath.Join(t.TempDir(), "pyvenvprobe-1.0-py3-none-any.whl")
+	const info = "pyvenvprobe-1.0.dist-info/"
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
 	for _, file := range [][2]string{
-		{"pyvenvprobe.py", fmt.Sprintf("VALUE = %d\n", major)},
-		{info + "METADATA", fmt.Sprintf("Metadata-Version: 2.1\nName: pyvenvprobe\nVersion: %d.0\n", major)},
+		{"pyvenvprobe.py", "VALUE = 1\n"},
+		{info + "METADATA", "Metadata-Version: 2.1\nName: pyvenvprobe\nVersion: 1.0\n"},
 		{info + "WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"},
 		{info + "RECORD", "pyvenvprobe.py,,\n" + info + "METADATA,,\n" + info + "WHEEL,,\n" + info + "RECORD,,\n"},
 	} {
@@ -1278,45 +1246,6 @@ func probeWheel(t *testing.T, major int) string {
 		t.Fatal(err)
 	}
 	return path
-}
-
-// checkProbe starts a Venv in dir with the requirements and asserts which version of pyvenvprobe it has.
-func checkProbe(t *testing.T, dir string, major int, requirements ...string) {
-	t.Helper()
-	v := startVenv(t, Config{
-		BaseDir:      dir,
-		Requirements: requirements,
-		Sources:      []string{"import pyvenvprobe\ndef value(args): return pyvenvprobe.VALUE\n"},
-	})
-	defer v.Close(context.Background())
-	var out int
-	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "value", nil, &out); err != nil || out != major {
-		t.Errorf("version = %d, %v, want %d", out, err, major)
-	}
-}
-
-// TestStart_Requirements asserts Start installs the requirements, skips the install when they are
-// unchanged, and installs them again when the venv had to be created again.
-func TestStart_Requirements(t *testing.T) {
-	wheel, dir := probeWheel(t, 1), t.TempDir()
-	requirements := []string{"# As in a requirements.txt", wheel + "  # a comment"}
-	checkProbe(t, dir, 1, requirements...)
-
-	// With the venv intact, pip is not run: it would fail without the wheel
-	hidden := wheel + ".hidden"
-	if err := os.Rename(wheel, hidden); err != nil {
-		t.Fatal(err)
-	}
-	checkProbe(t, dir, 1, requirements...)
-	if err := os.Rename(hidden, wheel); err != nil {
-		t.Fatal(err)
-	}
-
-	// The marker of the prior install must not stop the install into a new venv
-	if err := os.RemoveAll(filepath.Join(dir, "venv")); err != nil {
-		t.Fatal(err)
-	}
-	checkProbe(t, dir, 1, requirements...)
 }
 
 // TestCall_SmallOutputBuffer asserts output larger than the buffer neither fails nor blocks Python.
@@ -1368,6 +1297,8 @@ time.sleep(60)
 `
 
 func loadingSources(v *Venv) bool {
+	v.mu.Lock() // Start sets the directory
+	defer v.mu.Unlock()
 	_, err := os.Stat(v.metaPath("worker.py.loading"))
 	return err == nil
 }
@@ -1391,8 +1322,8 @@ func TestClose_DuringStart(t *testing.T) {
 		if err := v.Close(context.Background()); err != nil {
 			t.Errorf("Close: %v", err)
 		}
-		if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
-			t.Errorf("BaseDir after Close: %v, want it removed", err)
+		if _, err := os.Stat(v.dir); !os.IsNotExist(err) {
+			t.Errorf("directory after Close: %v, want it removed", err)
 		}
 		select {
 		case err := <-started:
@@ -1404,7 +1335,11 @@ func TestClose_DuringStart(t *testing.T) {
 		}
 	}
 	t.Run("CreatingVenv", func(t *testing.T) {
-		closeWhen(t, func(v *Venv) bool { return venvBinaryExists(filepath.Join(v.cfg.BaseDir, "venv")) })
+		closeWhen(t, func(v *Venv) bool {
+			v.mu.Lock()
+			defer v.mu.Unlock()
+			return v.dir != "" && venvBinaryExists(v.venvDir())
+		})
 	})
 	t.Run("LoadingSources", func(t *testing.T) {
 		closeWhen(t, loadingSources)
@@ -1840,9 +1775,6 @@ func TestClose_Concurrent(t *testing.T) {
 			t.Fatalf("Close of a closed Venv = %v, want nil", err)
 		}
 	}
-	if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
-		t.Errorf("BaseDir after Close: %v, want it removed", err)
-	}
 }
 
 // TestStart_AfterClose asserts Start on a closed Venv returns ErrClosed, whatever the state of its ctx.
@@ -1872,32 +1804,6 @@ func TestNew_OutputBufferTooLarge(t *testing.T) {
 			_ = v.Close(context.Background())
 			t.Errorf("New with OutputBufferKB %d succeeded, want an error", kb)
 		}
-	}
-}
-
-// TestStart_StartupOutput asserts code that runs as Python starts, before worker.py does, can print and read
-// stdin without touching the frames. The import lines of a .pth file are such code.
-func TestStart_StartupOutput(t *testing.T) {
-	cfg := Config{BaseDir: t.TempDir(), Sources: []string{"def ok(args): return 7\n"}}
-	_ = startVenv(t, cfg).Close(context.Background())
-	sites, err := filepath.Glob(filepath.Join(cfg.BaseDir, "venv", "lib", "python*", "site-packages"))
-	if err != nil || len(sites) != 1 {
-		t.Fatalf("site-packages = %v, %v", sites, err)
-	}
-	hook := "import sys; print('startup banner', repr(sys.stdin.read()), flush=True)\n"
-	if err := os.WriteFile(filepath.Join(sites[0], "startup.pth"), []byte(hook), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	v := newVenv(t, cfg)
-	ctx := testCtx(t, 15*time.Second)
-	if err := v.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
-		t.Errorf("ok: %v", err)
-	}
-	if out := string(v.TailStdOut()); !strings.Contains(out, "startup banner ''") {
-		t.Errorf("TailStdOut = %q, want the startup banner", out)
 	}
 }
 
@@ -1977,41 +1883,6 @@ func TestClose_FromLogger(t *testing.T) {
 	}
 }
 
-// TestStart_CopiedBaseDir asserts the requirements are installed into the venv of a copied BaseDir, not into the
-// one that it was copied from.
-func TestStart_CopiedBaseDir(t *testing.T) {
-	wheel := probeWheel(t, 1)
-	original, copied := filepath.Join(t.TempDir(), "original"), filepath.Join(t.TempDir(), "copied")
-	_ = startVenv(t, Config{BaseDir: original}).Close(context.Background())
-	if out, err := exec.Command("cp", "-R", original, copied).CombinedOutput(); err != nil {
-		t.Fatalf("cp: %v: %s", err, out)
-	}
-	// Nor may pip import what happens to be in the current directory
-	t.Chdir(t.TempDir())
-	if err := os.WriteFile("pip.py", []byte("raise SystemExit(1)\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	checkProbe(t, copied, 1, wheel)
-}
-
-// TestStart_IndirectRequirements asserts a change in what the requirements refer to is installed, although their
-// text is the same.
-func TestStart_IndirectRequirements(t *testing.T) {
-	wheel1, wheel2 := probeWheel(t, 1), probeWheel(t, 2)
-	dir := t.TempDir()
-	included := filepath.Join(t.TempDir(), "included.txt")
-	for i, wheel := range []string{wheel1, wheel2} {
-		if err := os.WriteFile(included, []byte(wheel+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		checkProbe(t, dir, i+1, "-r "+included)
-	}
-	for i, wheel := range []string{wheel1, wheel2} {
-		t.Setenv("PYVENV_PROBE_WHEEL", wheel)
-		checkProbe(t, dir, i+1, "${PYVENV_PROBE_WHEEL}")
-	}
-}
-
 // TestCall_PatchedJSON asserts Python code that replaces json.dumps doesn't affect the frames, and that a response
 // that can't be written at all ends the worker rather than leave the caller waiting.
 func TestCall_PatchedJSON(t *testing.T) {
@@ -2032,11 +1903,11 @@ def sabotage(args):
 	}
 }
 
-// TestStart_VanishedBaseDir asserts Start recovers when BaseDir was deleted, such as by a cleaner of temp files.
-func TestStart_VanishedBaseDir(t *testing.T) {
+// TestStart_VanishedDir asserts Start recovers when the directory was deleted, such as by a cleaner of temp files.
+func TestStart_VanishedDir(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"import os\ndef die(args): os._exit(1)\ndef hello(args): print('hello')\n"}})
 	ctx := testCtx(t, 30*time.Second)
-	if err := os.RemoveAll(v.cfg.BaseDir); err != nil {
+	if err := os.RemoveAll(v.dir); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
@@ -2045,8 +1916,8 @@ func TestStart_VanishedBaseDir(t *testing.T) {
 	if err := v.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if info, err := os.Stat(v.cfg.BaseDir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Errorf("BaseDir = %v, %v, want it private", info, err)
+	if info, err := os.Stat(v.dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("directory = %v, %v, want it private", info, err)
 	}
 	if err := v.CallAndAwait(ctx, "hello", nil, nil); err != nil {
 		t.Fatalf("hello: %v", err)
@@ -2056,36 +1927,6 @@ func TestStart_VanishedBaseDir(t *testing.T) {
 			t.Fatal("TailStdOut doesn't have the output of the new worker")
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-// TestStart_BaseDirInUse asserts only one Venv at a time can use a BaseDir, that a second one doesn't disturb the
-// first, and that it can start once the first is closed.
-func TestStart_BaseDirInUse(t *testing.T) {
-	cfg := Config{BaseDir: t.TempDir(), Sources: []string{"def hello(args): print('hello')\n"}}
-	first := startVenv(t, cfg)
-	ctx := testCtx(t, 30*time.Second)
-	if err := first.CallAndAwait(ctx, "hello", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	second := newVenv(t, cfg)
-	for range 2 {
-		if err := second.Start(ctx); !errors.Is(err, ErrInUse) {
-			t.Fatalf("Start of the second = %v, want ErrInUse", err)
-		}
-	}
-	for !strings.Contains(string(first.TailStdOut()), "hello") {
-		if ctx.Err() != nil {
-			t.Fatal("the first lost its output")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if err := first.CallAndAwait(ctx, "hello", nil, nil); err != nil {
-		t.Errorf("call to the first: %v", err)
-	}
-	_ = first.Close(ctx)
-	if err := second.Start(ctx); err != nil {
-		t.Errorf("Start of the second after the first closed: %v", err)
 	}
 }
 
@@ -2176,18 +2017,6 @@ func TestResultCacheTTL(t *testing.T) {
 	}
 }
 
-// TestStart_InUseWithMetaDeleted asserts a BaseDir stays locked even if all that a Venv put in it is deleted.
-func TestStart_InUseWithMetaDeleted(t *testing.T) {
-	cfg := Config{BaseDir: t.TempDir()}
-	startVenv(t, cfg)
-	if err := os.RemoveAll(filepath.Join(cfg.BaseDir, "meta")); err != nil {
-		t.Fatal(err)
-	}
-	if err := newVenv(t, cfg).Start(testCtx(t, 30*time.Second)); !errors.Is(err, ErrInUse) {
-		t.Errorf("Start of a second = %v, want ErrInUse", err)
-	}
-}
-
 // TestSources_Fork asserts a child that the sources fork as they load can't respond for its parent.
 func TestSources_Fork(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{`import os
@@ -2203,27 +2032,6 @@ def statuses(args): return [raised, loaded]
 	var out []int
 	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "statuses", nil, &out); err != nil || !reflect.DeepEqual(out, []int{1, 0}) {
 		t.Errorf("statuses of the children = %v, %v, want [1 0]", out, err)
-	}
-}
-
-func TestIndirectRequirement(t *testing.T) {
-	for text, want := range map[string]bool{
-		"-r other.txt":                                true,
-		"-rother.txt":                                 true,
-		"pandas\n  -c limits.txt":                     true,
-		"--requirement=other.txt":                     true,
-		"--no-index -r other.txt":                     true,
-		"--no-index --constraint limits.txt":          true,
-		`--no-index "-r" other.txt`:                   true,
-		"--index-url https://${TOKEN}@host/simple":    true,
-		"pandas==2.2.0\nscikit-learn>=1,<2":           false,
-		"zero-r==1.0\nx-c-y":                          false,
-		"--require-hashes\npandas==1 --hash=sha256:0": false,
-		"--index-url https://host/simple":             false,
-	} {
-		if got := indirectRequirement.MatchString(text); got != want {
-			t.Errorf("indirectRequirement matches %q = %v, want %v", text, got, want)
-		}
 	}
 }
 
@@ -2244,5 +2052,99 @@ def interrupt(args):
 	var status int
 	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "interrupt", nil, &status); err != nil || status != 1 {
 		t.Errorf("interrupt = %d, %v, want 1", status, err)
+	}
+}
+
+// TestStart_Requirements asserts Start installs the requirements, that a later Start of the same Venv skips the
+// install, and that it installs them again if the venv is gone.
+func TestStart_Requirements(t *testing.T) {
+	wheel := probeWheel(t)
+	// Nor may pip import what happens to be in the current directory
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("pip.py", []byte("raise SystemExit(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v := startVenv(t, Config{
+		Requirements: []string{"# As in a requirements.txt", wheel + "  # a comment"},
+		Sources:      []string{"import os, pyvenvprobe\ndef value(args): return pyvenvprobe.VALUE\ndef die(args): os._exit(1)\n"},
+	})
+	ctx := testCtx(t, 60*time.Second)
+	restart := func() {
+		t.Helper()
+		if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+			t.Fatalf("die = %v, want ErrDied", err)
+		}
+		if err := v.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		var out int
+		if err := v.CallAndAwait(ctx, "value", nil, &out); err != nil || out != 1 {
+			t.Errorf("value = %d, %v, want 1", out, err)
+		}
+	}
+	// pip is not run: it would fail without the wheel
+	hidden := wheel + ".hidden"
+	if err := os.Rename(wheel, hidden); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if err := os.Rename(hidden, wheel); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(v.venvDir()); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+}
+
+// TestConfig_BaseDir asserts Venvs that have the same BaseDir don't share anything in it, and that each removes
+// only what is its own.
+func TestConfig_BaseDir(t *testing.T) {
+	baseDir := filepath.Join(t.TempDir(), "with space", "base")
+	cfg := Config{BaseDir: baseDir, Sources: []string{"def ok(args): return 7\n"}}
+	_ = newVenv(t, cfg).Close(context.Background())
+	if _, err := os.Stat(baseDir); !os.IsNotExist(err) {
+		t.Errorf("BaseDir of a Venv that was not started: %v, want nothing on disk", err)
+	}
+	first, second := startVenv(t, cfg), startVenv(t, cfg)
+	_ = first.Close(context.Background())
+	if err := second.CallAndAwait(testCtx(t, 10*time.Second), "ok", nil, nil); err != nil {
+		t.Errorf("call to the second after the first closed: %v", err)
+	}
+	mine := filepath.Join(baseDir, "mine.txt")
+	if err := os.WriteFile(mine, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = second.Close(context.Background())
+	entries, err := os.ReadDir(baseDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "mine.txt" {
+		t.Errorf("BaseDir after Close = %v, %v, want only mine.txt", entries, err)
+	}
+}
+
+// TestStart_StartupOutput asserts code that runs as Python starts, before worker.py does, can print and read
+// stdin without touching the frames. The import lines of a .pth file are such code.
+func TestStart_StartupOutput(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"import os\ndef ok(args): return 7\ndef die(args): os._exit(1)\n"}})
+	sites, err := filepath.Glob(filepath.Join(v.venvDir(), "lib", "python*", "site-packages"))
+	if err != nil || len(sites) != 1 {
+		t.Fatalf("site-packages = %v, %v", sites, err)
+	}
+	hook := "import sys; print('startup banner', repr(sys.stdin.read()), flush=True)\n"
+	if err := os.WriteFile(filepath.Join(sites[0], "startup.pth"), []byte(hook), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := testCtx(t, 15*time.Second)
+	if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+		t.Fatalf("die = %v, want ErrDied", err)
+	}
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
+		t.Errorf("ok: %v", err)
+	}
+	if out := string(v.TailStdOut()); !strings.Contains(out, "startup banner ''") {
+		t.Errorf("TailStdOut = %q, want the startup banner", out)
 	}
 }

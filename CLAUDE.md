@@ -65,7 +65,7 @@ the bytes between Go and Python during debugging is human-readable.
 ### Why worker.py is embedded, not pip-installed
 
 `worker.py` is bundled into the Go binary via `//go:embed worker.py`. Start writes it to disk
-at `BaseDir/meta/worker.py` and runs it. The alternative — installing a `pyvenv-worker`
+at `<dir>/meta/worker.py` and runs it. The alternative — installing a `pyvenv-worker`
 package via pip — would couple the Python-side script to the published version of a separate
 PyPI artifact, which would have to be kept in sync with the Go module.
 
@@ -93,7 +93,7 @@ to do anyway. The wait ends with the second caller's own ctx, which is why the l
 capacity 1 and not a `sync.Mutex`.
 
 `Close` takes `startLock` too, after canceling the ctx of a Start in progress. Without it, Close
-could tear down the rings and `BaseDir` under a running Start, which would then spawn a worker
+could tear down the rings and the directory under a running Start, which would then spawn a worker
 that nothing owns.
 
 ### LivenessCallback is asymmetric on purpose
@@ -122,27 +122,24 @@ This keeps the contract clean: "if you got `StateReady`, you may later get `Stat
 you didn't, you won't." The microservice consuming this callback can write a simple
 sub-activation / recovery loop without bookkeeping for the never-ready case.
 
-### The pip-install marker is a literal string, not a hash
+### Every `Venv` has a directory of its own
 
-Start writes `BaseDir/meta/.requirements` containing `strings.Join(Requirements, "\n")`.
-Subsequent Starts compare current Requirements against this file; if unchanged, pip install
-is skipped. The marker is removed before the venv is created and before each pip install, so it
-never outlives the packages it lists.
+`Start` makes a directory with a unique name in `Config.BaseDir`, or in the system's temp directory,
+and `Close` removes it. What was done in it (`venvCreated`, `installed`) is known in memory, and lets
+a Start after a death or an error skip those steps.
 
-pip reads the requirements from `BaseDir/meta/requirements.txt`, which is renamed to the marker once
-they are installed. Passing them as arguments would be a different syntax: a file can have comments,
-for one.
+A `BaseDir` used to be the directory itself, which a later Venv could reuse. Everything that made
+that safe was a source of bugs: markers on disk for an interrupted creation and for the installed
+requirements, telling when a `-r` file or a `${VAR}` had changed, a lock against a second Venv, and
+whose directory it was to delete. Requiring an empty directory would not do either, since after a
+crash it isn't empty.
 
-A SHA256 (or any hash) would work too, but adds nothing — pip cares about the order of
-requirements, so any reorder is a "real" change. The literal joined string is
-identical-on-the-byte-for-byte basis to "what we'd hand pip," and it's debuggable: `cat
-.requirements` shows you exactly what's installed.
+The cost is that each run of a program creates the venv and installs the packages again. If that
+matters, consider a read-only option for a venv that was built ahead of time rather than reuse.
+A program that ends without `Close` leaves its directory behind.
 
-Hash would also obscure the diagnostic: an operator looking at the marker can read the
-package list directly.
-
-The text doesn't tell whether a file that a `-r` or `-c` line names has changed, or the value of a
-`${VAR}`, so with either of those pip runs on each Start. When nothing changed it has nothing to do.
+pip reads the requirements from a file rather than as arguments, which have a different syntax: a
+file can have comments, for one.
 
 ### State machine, minus the state-op error sticky state
 
@@ -289,25 +286,6 @@ bounded request the same way. A completed call is checked before anything else, 
 delivered even when ctx has no time left.
 
 ## Things that would surprise future-me
-
-- **`BaseDir` defaults to a `MkdirTemp` directory created by `New`**, not by `Start`. The
-  default temp dir is created eagerly so `Close` always has something to clean up. A caller
-  that wants persistent venvs (e.g. for fast reuse across program restarts) must set
-  `BaseDir` explicitly. `Close` removes only the default temp dir, never a `BaseDir` that the
-  caller set.
-
-- **`BaseDir` is locked from `Start` to `Close`** with `flock`, which the kernel releases if the
-  process dies. The lock is on the directory itself: a lock file could be deleted, and the next Venv
-  would then lock a new one. Two Venvs in one directory would create the venv over each other, run pip
-  concurrently and truncate each other's output. On a file system without locks, such as some NFS
-  mounts, there is no such protection and Start doesn't complain.
-
-- **`venv` binary existence check skips bootstrap.** Start checks `BaseDir/venv/bin/python`
-  and skips `python3 -m venv` if it exists. That binary appears before pip does, so its presence
-  doesn't prove that the venv is complete: `BaseDir/meta/.creating` exists while the venv is being
-  created, and a Start that finds it creates the venv again with `--clear`. The marker flags an
-  interrupted creation rather than a finished one so that a venv that was built by other means,
-  such as in a container image, is used as is and never cleared.
 
 - **venv creation and pip run in a process group of their own.** Both start subprocesses, which hold
   the output pipes, so killing only the direct child would leave `Start` waiting for them past the

@@ -75,7 +75,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,9 +96,6 @@ var (
 	// either because it was never issued, the result was already consumed by a prior Await,
 	// or the result aged out of the cache.
 	ErrUnknown = errors.New("pyvenv: unknown callID")
-	// ErrInUse is returned by Start when another Venv, of this process or another, has started in the
-	// same [Config.BaseDir] and is not closed yet. Start can be tried again.
-	ErrInUse = errors.New("pyvenv: BaseDir is in use by another Venv")
 )
 
 // State identifies an async lifecycle transition observed by a [LivenessCallback].
@@ -147,15 +143,11 @@ type Config struct {
 	// skips the pip install pass. Each entry is a line of a requirements.txt, and pip reads
 	// them from such a file, so comments, options that a file may have and ${VAR} references
 	// work, but options of the command line alone, such as --upgrade, do not. A relative path
-	// in a -r or -c line is relative to <BaseDir>/meta.
+	// in a -r or -c line is relative to that file, so use an absolute one.
 	//
-	// The install is skipped if the entries are the same as those last installed in BaseDir,
-	// unless they have a -r or -c line or a ${VAR} reference, whose targets can change. Then
-	// pip runs on each Start. A change in the files of a local path is not noticed.
-	//
-	// The entries are saved in BaseDir, readable by other users if BaseDir is. Keep
-	// credentials out of them with ${VAR}. Even so, pip may print a URL with the credentials
-	// in it, and what it prints is in TailStdOut, TailStdErr and the files behind them.
+	// The entries are on disk until Close. ${VAR} keeps credentials out of them, but pip may
+	// still print a URL with the credentials in it, and what it prints is in TailStdOut,
+	// TailStdErr and the files behind them.
 	Requirements []string
 
 	// MaxWorkers is the size of the Python ThreadPoolExecutor that serves concurrent
@@ -163,11 +155,9 @@ type Config struct {
 	// thread-safe and benefits from concurrent dispatch.
 	MaxWorkers int
 
-	// BaseDir is the on-disk directory holding the venv tree (`<dir>/venv/`) and the
-	// worker output buffers (`<dir>/meta/`). A directory set here is kept by Close, so that a
-	// later Venv can reuse the venv in it, but only one Venv at a time can: Start returns
-	// [ErrInUse] until the other one is closed. Default: a temp directory that New creates and
-	// Close removes.
+	// BaseDir is where the Venv makes a directory of its own, with a unique name, for the venv
+	// tree and the worker output buffers. Close removes that directory. Any number of Venvs can
+	// have the same BaseDir. Default: the system's temp directory.
 	BaseDir string
 
 	// OutputBufferKB sizes each of the two ring files per stream. Each Venv has
@@ -191,7 +181,11 @@ type Config struct {
 type Venv struct {
 	cfg Config
 
-	ownsBaseDir bool // BaseDir is a temp directory that New created, which Close removes.
+	// dir is a private directory in BaseDir that Start creates and Close removes, and the other two tell what is
+	// in it. Start and Close touch them while they hold startLock, and set dir under mu too.
+	dir         string
+	venvCreated bool
+	installed   bool // the requirements
 
 	// startLock serializes Start; one Start at a time per Venv. Sending takes it and receiving releases it. It
 	// is a channel rather than a mutex so that waiting for it can end with a ctx.
@@ -202,7 +196,6 @@ type Venv struct {
 	worker   *worker // the current one, which may have exited; nil before Start and after Close
 	stdoutRW *ringWriter
 	stderrRW *ringWriter
-	lock     *os.File // held on BaseDir from Start to Close
 
 	// Call tracking. Each Call inserts an entry; completeCall stores the terminal result
 	// and closes the entry's done channel; Await/Result observe done and atomically consume.
@@ -283,20 +276,11 @@ func New(cfg Config) (*Venv, error) {
 	if cfg.ResultCacheTTL == 0 {
 		cfg.ResultCacheTTL = 15 * time.Minute
 	}
-	ownsBaseDir := cfg.BaseDir == ""
-	if ownsBaseDir {
-		dir, err := os.MkdirTemp("", "pyvenv-")
-		if err != nil {
-			return nil, fmt.Errorf("create temp BaseDir: %w", err)
-		}
-		cfg.BaseDir = dir
-	}
 	closing, cancelClosing := context.WithCancel(context.Background())
 	return &Venv{
-		cfg:         cfg,
-		ownsBaseDir: ownsBaseDir,
-		calls:       map[string]*callEntry{},
-		startLock:   make(chan struct{}, 1),
+		cfg:       cfg,
+		calls:     map[string]*callEntry{},
+		startLock: make(chan struct{}, 1),
 
 		closing:       closing,
 		cancelClosing: cancelClosing,
@@ -304,12 +288,10 @@ func New(cfg Config) (*Venv, error) {
 	}, nil
 }
 
-// Start creates the on-disk venv (skipping the create step if one is already present at
-// BaseDir/venv), runs `pip install` if [Config.Requirements] is non-empty, spawns the worker,
+// Start creates the on-disk venv, runs `pip install` if [Config.Requirements] is non-empty, spawns the worker,
 // loads the embedded sources, and waits for the worker to emit its initial ready frame.
-// Returns when the worker is ready or ctx expires. Safe to retry after [StateDied]: the on-disk
-// venv is reused, pip install is skipped if the install marker is current, and a fresh worker
-// is spawned.
+// Returns when the worker is ready or ctx expires. Safe to call again after [StateDied] or an
+// error: it skips the steps that a prior Start of this Venv completed, and spawns a fresh worker.
 func (v *Venv) Start(ctx context.Context) error {
 	err := v.start(ctx)
 	if err != nil && v.closed.Load() {
@@ -361,7 +343,7 @@ func (v *Venv) start(ctx context.Context) error {
 // doStart gets the venv ready, spawns a worker and has it load the sources. On success the Venv is in
 // stateReady and the LivenessCallback has been told.
 func (v *Venv) doStart(ctx context.Context) error {
-	if err := v.openMeta(); err != nil {
+	if err := v.ensureDir(); err != nil {
 		return err
 	}
 	if err := v.ensureVenv(ctx); err != nil {
@@ -398,43 +380,42 @@ func (v *Venv) doStart(ctx context.Context) error {
 }
 
 func (v *Venv) venvDir() string {
-	return filepath.Join(v.cfg.BaseDir, "venv")
+	return filepath.Join(v.dir, "venv")
 }
 
 func (v *Venv) metaPath(name string) string {
-	return filepath.Join(v.cfg.BaseDir, "meta", name)
+	return filepath.Join(v.dir, "meta", name)
 }
 
-// openMeta locks BaseDir, creates the meta directory and opens the rings in it, unless a prior Start did and nothing
-// has deleted them since, as a cleaner of temp files may.
-func (v *Venv) openMeta() error {
+// ensureDir creates the directory of the Venv and opens the rings in it, unless a prior Start did. If something is
+// missing from it since, as when a cleaner of temp files was there, it starts over with a new one.
+func (v *Venv) ensureDir() error {
+	if v.stdoutRW != nil && v.stdoutRW.intact() && v.stderrRW.intact() &&
+		(!v.venvCreated || venvBinaryExists(v.venvDir())) {
+		return nil
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.stdoutRW != nil {
-		if v.stdoutRW.intact() && v.stderrRW.intact() {
-			return nil
-		}
 		_ = v.stdoutRW.Close()
 		_ = v.stderrRW.Close()
 		v.stdoutRW, v.stderrRW = nil, nil
 	}
-	// BaseDir may be another directory by now, so the lock is taken anew
-	_ = v.lock.Close() // harmless if nil
-	v.lock = nil
-
-	perm := os.FileMode(0o755)
-	if v.ownsBaseDir {
-		perm = 0o700 // as MkdirTemp made it
+	if v.dir != "" {
+		_ = os.RemoveAll(v.dir)
 	}
-	if err := os.MkdirAll(v.cfg.BaseDir, perm); err != nil {
+	v.dir, v.venvCreated, v.installed = "", false, false
+
+	if v.cfg.BaseDir != "" {
+		if err := os.MkdirAll(v.cfg.BaseDir, 0o755); err != nil {
+			return err
+		}
+	}
+	dir, err := os.MkdirTemp(v.cfg.BaseDir, "pyvenv-")
+	if err != nil {
 		return err
 	}
-	// Locked before anything in it is touched, since it may belong to another Venv
-	var err error
-	v.lock, err = lockDir(v.cfg.BaseDir)
-	if err != nil {
-		return fmt.Errorf("lock BaseDir %s: %w", v.cfg.BaseDir, err)
-	}
+	v.dir = dir
 	stdoutRW, err := newRingWriter(v.metaPath(""), "stdout", v.cfg.OutputBufferKB*1024)
 	if err != nil {
 		return err
@@ -448,65 +429,35 @@ func (v *Venv) openMeta() error {
 	return nil
 }
 
-// Markers in the meta directory
-const (
-	creatingMarker     = ".creating"     // there only while the venv is being created
-	requirementsMarker = ".requirements" // the requirements that are installed in the venv
-)
-
-// ensureVenv creates the venv unless there is one. Finding the creatingMarker means that an earlier creation
-// was interrupted, which can leave a python binary with no pip.
+// ensureVenv creates the venv, unless a prior Start did. What an interrupted one left behind is cleared.
 func (v *Venv) ensureVenv(ctx context.Context) error {
-	_, err := os.Stat(v.metaPath(creatingMarker))
-	interrupted := err == nil
-	if !interrupted && venvBinaryExists(v.venvDir()) {
+	if v.venvCreated {
 		return nil
 	}
 	v.logStart(ctx, "creating venv", "dir", v.venvDir())
-	if err := os.WriteFile(v.metaPath(creatingMarker), nil, 0o644); err != nil {
-		return err
-	}
-	// A new venv has none of the packages that the marker lists
-	if err := os.Remove(v.metaPath(requirementsMarker)); err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	if err := v.run(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", v.venvDir()); err != nil {
 		return err
 	}
-	return os.Remove(v.metaPath(creatingMarker))
+	v.venvCreated = true
+	return nil
 }
 
-// indirectRequirement matches requirements that depend on something other than their own text: another file, or
-// an environment variable. An option can follow others on its line, be quoted, or be abbreviated. A match too many
-// only costs a run of pip.
-var indirectRequirement = regexp.MustCompile(`(^|\s)["']?(-r|-c|--requirem|--c)|\$\{`)
-
-// installRequirements runs pip install if the requirements changed since the last successful install, or if
-// their text alone can't tell.
+// installRequirements runs pip install, unless a prior Start did.
 func (v *Venv) installRequirements(ctx context.Context) error {
-	if len(v.cfg.Requirements) == 0 {
-		return nil
-	}
-	want := strings.Join(v.cfg.Requirements, "\n")
-	got, _ := os.ReadFile(v.metaPath(requirementsMarker))
-	if string(got) == want && !indirectRequirement.MatchString(want) {
+	if v.installed || len(v.cfg.Requirements) == 0 {
 		return nil
 	}
 	// Only their number, since a requirement can be a URL with credentials in it
 	v.logStart(ctx, "pip install", "packages", len(v.cfg.Requirements))
-	// An install that fails can leave the venv changed, so the marker no longer describes it
-	_ = os.Remove(v.metaPath(requirementsMarker))
-	// pip reads the requirements from what becomes the marker once they are installed
-	pending := v.metaPath("requirements.txt")
-	if err := os.WriteFile(pending, []byte(want), 0o644); err != nil {
+	path := v.metaPath("requirements.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(v.cfg.Requirements, "\n")), 0o600); err != nil {
 		return err
 	}
-	// Not bin/pip, a script with the absolute path of the venv that it was made in, which in a copy of that venv
-	// is the wrong one. -I keeps python from importing modules from the current directory.
-	if err := v.run(ctx, pythonPath(v.venvDir()), "-I", "-m", "pip", "install", "-r", pending); err != nil {
+	// -I keeps python from importing modules from the current directory
+	if err := v.run(ctx, pythonPath(v.venvDir()), "-I", "-m", "pip", "install", "-r", path); err != nil {
 		return err
 	}
-	_ = os.Rename(pending, v.metaPath(requirementsMarker))
+	v.installed = true
 	return nil
 }
 
@@ -830,7 +781,7 @@ func (v *Venv) TailStdErr() []byte {
 }
 
 // Close kills the subprocess, closes the ring writers, and marks the Venv terminal. It removes
-// the temp directory that New created, but not a [Config.BaseDir] that the caller set. A Start in
+// the directory that Start created. A Start in
 // progress is interrupted and returns [ErrClosed]. In-flight Await returns [ErrClosed].
 // Results that were not claimed are dropped. Subprocesses that Python code started are not killed.
 //
@@ -845,7 +796,7 @@ func (v *Venv) Close(ctx context.Context) error {
 	}
 	defer close(v.closeDone)
 	// Interrupt a Start in progress and wait for it to return, so that it can't go on to spawn a worker
-	// or to write to BaseDir after they are cleaned up here. A Start from now on returns ErrClosed.
+	// or to write to disk after they are cleaned up here. A Start from now on returns ErrClosed.
 	v.cancelClosing()
 	v.startLock <- struct{}{}
 	defer func() { <-v.startLock }()
@@ -854,8 +805,6 @@ func (v *Venv) Close(ctx context.Context) error {
 	v.state = stateClosed
 	w, stdoutRW, stderrRW := v.worker, v.stdoutRW, v.stderrRW
 	v.worker, v.stdoutRW, v.stderrRW = nil, nil, nil
-	lock := v.lock
-	v.lock = nil
 	v.mu.Unlock()
 
 	if w != nil {
@@ -876,17 +825,16 @@ func (v *Venv) Close(ctx context.Context) error {
 	v.calls = map[string]*callEntry{}
 	v.pendingMu.Unlock()
 
-	// A worker that is still exiting could write to BaseDir while it is removed
+	// A worker that is still exiting could write to the directory while it is removed
 	if w != nil {
 		select {
 		case <-w.exited:
 		case <-ctx.Done():
 		}
 	}
-	if v.ownsBaseDir {
-		_ = os.RemoveAll(v.cfg.BaseDir)
+	if v.dir != "" {
+		_ = os.RemoveAll(v.dir)
 	}
-	_ = lock.Close() // harmless if nil
 	return nil
 }
 

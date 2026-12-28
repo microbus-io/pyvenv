@@ -114,15 +114,15 @@ one that `multiprocessing` spawns, can't unpickle them.
 | Phase | What happens |
 |---|---|
 | `New` | Validate config; no subprocess yet. |
-| `Start` | Create venv on disk (if absent) via `python3 -m venv`. Run `pip install` if `Requirements` changed since last successful install, or if they refer to another file or to an environment variable. Spawn `worker.py` under the venv's Python. Send it the `Sources` in one `define` frame, and block until it has loaded them and replies with its `ready` frame. |
+| `Start` | Create a venv in a directory of its own via `python3 -m venv`. Run `pip install` if there are `Requirements`. Spawn `worker.py` under the venv's Python. Send it the `Sources` in one `define` frame, and block until it has loaded them and replies with its `ready` frame. |
 | `Call` | Marshal `args` to JSON, send a `call` frame, return a `callID`. Does not block on Python execution. |
 | `Await` | Block until the call identified by `callID` completes or ctx expires. On success, unmarshal the result and consume the entry — subsequent Awaits on the same callID return `ErrUnknown`. On ctx expiry, do not consume. |
 | `Poll` | Wait for most of ctx's remaining time, then report. Returns `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, and `(false, nil)` if the call is still running when the window ends, without consuming it. A ctx with no deadline is waited on in full. Use it when a deadline-bounded caller must hand the wait on, such as a workflow task that retries. |
 | `Result` | Non-blocking peek. Returns `(false, nil)` while the call is in flight, `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, `(false, ErrUnknown)` when the callID is unknown. |
 | `CallAndAwait` | Convenience: `Call` followed by `Await` on the same goroutine. Synchronous shape. If ctx ends first, the result is discarded. |
-| `Close` | Kill the subprocess, wake parked Awaits and interrupt a `Start` in progress, all with `ErrClosed`. Drop unclaimed results. Subprocesses that Python code started are not killed. Remove the venv on disk, unless `Config.BaseDir` was set, in which case it is kept for reuse. Idempotent. |
+| `Close` | Kill the subprocess, wake parked Awaits and interrupt a `Start` in progress, all with `ErrClosed`. Drop unclaimed results. Subprocesses that Python code started are not killed. Remove the venv on disk. Idempotent. |
 
-`Start` is safe to call again after `StateDied`. The on-disk venv is reused, `pip install` is skipped if requirements are unchanged, and a fresh worker is spawned.
+`Start` is safe to call again after `StateDied` or an error. It skips the steps that already succeeded, so the venv and its packages are reused, and spawns a fresh worker.
 
 ## Liveness
 
@@ -230,15 +230,14 @@ is one `Venv` per worker, not multiple workers within one `Venv`. Run
 several `Venv` instances in your Go program if you need process-level
 parallelism.
 
-Each `Venv` needs a `BaseDir` of its own, which it has by default. If you set
-`Config.BaseDir`, only one live `Venv` can use it at a time, across processes
-too: `Start` returns `ErrInUse` until the other one is closed or its process
-ends.
+Each `Venv` has a private directory, which `Start` creates and `Close` removes,
+so they don't interfere with each other. Set `Config.BaseDir` to choose where
+those directories go, such as on a disk with more room than the system's temp
+directory. A program that ends without `Close` leaves its directory behind.
 
 ## Output buffers
 
-Each `Venv` has rolling stdout and stderr buffers on disk under
-`BaseDir/meta/`. `TailStdOut()` and `TailStdErr()` return up to
+Each `Venv` has rolling stdout and stderr buffers in its directory on disk. `TailStdOut()` and `TailStdErr()` return up to
 `2 * OutputBufferKB` KB of recent output. Pull-based: callers only pay
 for output they actually fetch.
 
