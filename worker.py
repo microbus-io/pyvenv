@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pyvenv worker. Reads length-prefixed JSON frames on stdin, loads the
+# pyvenv worker. Reads length-prefixed JSON frames from a pipe, loads the
 # sources of the `define` frame, runs each `call` frame on a
-# ThreadPoolExecutor, and writes response frames on stdout under a lock.
+# ThreadPoolExecutor, and writes response frames to another pipe.
 
 import argparse
 import json
@@ -30,47 +30,43 @@ import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
 
-# A Ctrl-C in the terminal reaches every process of the Go program's group. Whether to stop on it is up to
-# the Go program, which may want to finish its calls first; the worker exits when its stdin closes.
-signal.signal(signal.SIGINT, signal.SIG_IGN)
-
 # The sources run in a module of their own, one that can be imported, so that pickle finds the classes and
 # functions that they define.
 _module = types.ModuleType("pyvenv_sources")
 sys.modules[_module.__name__] = _module
 GLOBALS = _module.__dict__
-_stdout_lock = threading.Lock()
-# Frames go to a private duplicate of stdout. File descriptor 1 is then pointed at the pipe the Go
-# side passes as file descriptor 3, so that prints, native code and subprocesses reach the stdout
-# ring rather than the frame stream.
-_stdout = os.fdopen(os.dup(1), "wb")
-os.dup2(3, 1)
-os.close(3)
-sys.stdout.reconfigure(line_buffering=True)
-# Likewise for stdin: frames are read from a private duplicate, and user code that reads file
-# descriptor 0 sees EOF instead of swallowing frames.
-_stdin = os.fdopen(os.dup(0), "rb")
-_devnull = os.open(os.devnull, os.O_RDONLY)
-os.dup2(_devnull, 0)
-os.close(_devnull)
+
+# The pipes that carry the frames, on file descriptors that the Go side passes. They are opened by main, not here,
+# since a process that multiprocessing spawns imports this file too, without those descriptors.
+_frames_out = None
+_frames_in = None
+_frames_out_lock = threading.Lock()
+
+
+def open_frames():
+    global _frames_out, _frames_in
+    for fd in (3, 4):
+        os.set_inheritable(fd, False)  # a subprocess must not hold on to them
+    _frames_out = os.fdopen(3, "wb")
+    _frames_in = os.fdopen(4, "rb")
 
 
 def write_frame(obj):
     # NaN and Infinity are not valid JSON and the Go side would drop the frame, so raise instead.
     data = json.dumps(obj, default=str, allow_nan=False).encode("utf-8")
-    with _stdout_lock:
-        _stdout.write(struct.pack(">I", len(data)))
-        _stdout.write(data)
-        _stdout.flush()
+    with _frames_out_lock:
+        _frames_out.write(struct.pack(">I", len(data)))
+        _frames_out.write(data)
+        _frames_out.flush()
 
 
 def read_frame():
     # A read returns less than it was asked for only at the end of the stream
-    header = _stdin.read(4)
+    header = _frames_in.read(4)
     if len(header) < 4:
         return None
     (n,) = struct.unpack(">I", header)
-    body = _stdin.read(n)
+    body = _frames_in.read(n)
     return body if len(body) == n else None
 
 
@@ -157,6 +153,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-workers", type=int, default=1)
     opts = parser.parse_args()
+
+    # A Ctrl-C in the terminal reaches every process of the Go program's group. Whether to stop on it is up to
+    # the Go program, which may want to finish its calls first; the worker exits when its frames end.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sys.stdout.reconfigure(line_buffering=True)
+    open_frames()
 
     executor = ThreadPoolExecutor(max_workers=opts.max_workers)
 

@@ -1,8 +1,8 @@
 # pyvenv
 
 Runs a Python virtual environment as an in-process worker for a Go program. The Go side spawns
-one long-lived Python subprocess per `Venv`, talks to it over length-prefixed JSON frames on
-stdin/stdout, and exposes typed `Call` into named Python functions.
+one long-lived Python subprocess per `Venv`, talks to it over length-prefixed JSON frames over
+pipes, and exposes typed `Call` into named Python functions.
 
 The [README](README.md) covers how to use the package. This file captures *why* it is shaped
 the way it is. The big design choices and the gotchas a future maintainer will hit.
@@ -37,16 +37,20 @@ The cost we accept: zero cross-program venv sharing. Two Go programs using `sent
 transformers` each pip-install it into their own venv. Caching that across programs is an
 orchestration concern (shared volume, pre-built image) and explicitly out of scope.
 
-### Why stdin/stdout JSON frames
+### Why JSON frames over pipes
 
-The wire is length-prefixed JSON over the worker's stdin/stdout: 4-byte big-endian length,
-then a JSON body. The Python side mirrors the same encoding (see `worker.py`'s `write_frame`/
-`read_frame`).
+The wire is length-prefixed JSON over a pair of pipes: 4-byte big-endian length, then a JSON body.
+The Python side mirrors the same encoding (see `worker.py`'s `write_frame`/`read_frame`).
+
+The pipes are file descriptors 3 and 4 of the worker (`cmd.ExtraFiles`), not its stdin and stdout.
+Frames went over those at first, and `worker.py` moved them out of the way of Python code as it
+started, but that was too late: a `sitecustomize` or a `.pth` file runs earlier, and what it prints
+would be read as a frame.
 
 Alternatives considered: Unix sockets, gRPC, shared memory.
 
 - **Unix sockets**: portable enough, but require coordinating socket paths, cleanup on
-  unexpected termination, permissions, and an extra connection handshake. stdin/stdout gives
+  unexpected termination, permissions, and an extra connection handshake. A pipe gives
   the same byte stream guarantees without any path or lifecycle to manage.
 - **gRPC**: adds a non-trivial Python and Go dependency for a one-process-deep RPC. Overkill
   for "call this function and wait."
@@ -54,7 +58,7 @@ Alternatives considered: Unix sockets, gRPC, shared memory.
   IPC-grade ring buffer or queue, plus all the cleanup-on-crash machinery that the kernel
   hands you for free with pipes.
 
-stdin/stdout is the cheapest correct choice. The kernel cleans up pipes when either side dies.
+A pair of pipes is the cheapest correct choice. The kernel cleans up pipes when either side dies.
 No paths, no permissions, no extra deps. JSON keeps the protocol introspectable — `cat`-ing
 the bytes between Go and Python during debugging is human-readable.
 
@@ -300,16 +304,15 @@ delivered even when ctx has no time left.
   a Python function that mutates global state) passes `nil` and avoids the json.Unmarshal.
 
 - **Python prints + module side effects go to the ring buffer, not the Go logger.** Print
-  statements in a user's Python function land in `stdout-a`/`stdout-b`. They travel on a pipe of
-  their own (`cmd.ExtraFiles`, file descriptor 3 in the worker): the worker keeps a private
-  duplicate of stdout for frames and points file descriptor 1 at that pipe, so a print, native
-  code or a subprocess can't corrupt the frame stream. Operational logging
-  on the Python side should write to stderr (also captured in the ring), or return data in
-  the call result and let Go log it.
+  statements in a user's Python function land in `stdout-a`/`stdout-b`, as does the output of native
+  code or a subprocess. Operational logging on the Python side should write to stderr (also captured
+  in the ring), or return data in the call result and let Go log it.
 
-- **Python code can't read stdin.** The worker reads frames from a private duplicate and points
-  file descriptor 0 at `/dev/null`, so `input()` raises `EOFError` and a subprocess that inherits
-  stdin sees EOF. Otherwise either could block on the pipe or swallow a frame.
+- **Python code can't read stdin.** It is `/dev/null`, so `input()` raises `EOFError` and a
+  subprocess that inherits stdin sees EOF.
+
+- **`worker.py` must have no side effects on import.** A process that `multiprocessing` spawns
+  imports it again, without the frame pipes, so whatever touches the process belongs in `main`.
 
 - **The worker's output pipes are made with `os.Pipe`, not `cmd.StdoutPipe`.** `cmd.Wait` closes
   the latter as soon as the process exits, which lost a result that the worker had written but the
@@ -317,12 +320,12 @@ delivered even when ctx has no time left.
   for at most `drainTimeout`, since a subprocess that outlives the worker can hold the pipes open.
 
 - **The worker ends with `os._exit`, so `atexit` handlers don't run.** `Close` kills the
-  worker, so they can't be relied on in any case. The worker calls `os._exit` when its stdin
-  closes, which is how it learns that the Go program is gone. A normal exit joins the executor's
+  worker, so they can't be relied on in any case. The worker calls `os._exit` when its
+  frames end, which is how it learns that the Go program is gone. A normal exit joins the executor's
   threads, so a call that never ends would keep an orphaned worker running forever. A thread of its
-  own reads stdin, so that the worker notices even while the sources are loading. They load on the
+  own reads the frames, so that the worker notices even while the sources are loading. They load on the
   main thread, not the other way around, since some imports only work there. The thread needs the
-  GIL to act on the end of stdin, so native code that holds the GIL keeps an orphaned worker alive
+  GIL to act on their end, so native code that holds the GIL keeps an orphaned worker alive
   until it returns. Nothing in portable Python gets around that: it takes a C signal handler or
   Linux's `PR_SET_PDEATHSIG`, which fires when the parent's *thread* exits and so misfires under Go.
 

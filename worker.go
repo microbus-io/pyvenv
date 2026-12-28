@@ -31,10 +31,10 @@ import (
 // reset, and a frame or an exit of a prior worker can't be taken for one of its replacement.
 type worker struct {
 	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	out    *frameQueue   // frames on their way to the worker; closed when it exits
-	loaded chan error    // receives the outcome of loading the sources; capacity 1
-	exited chan struct{} // closed once the worker has exited and its frames are dispatched
+	frames io.WriteCloser // its end tells the worker to exit
+	out    *frameQueue    // frames on their way to the worker; closed when it exits
+	loaded chan error     // receives the outcome of loading the sources; capacity 1
+	exited chan struct{}  // closed once the worker has exited and its frames are dispatched
 
 	exitErr error // wraps ErrDied; set before exited is closed
 }
@@ -51,39 +51,38 @@ func (v *Venv) spawnWorker() (*worker, error) {
 	}
 	cmd := exec.Command(pythonPath(v.venvDir()), script, "--max-workers", strconv.Itoa(v.cfg.MaxWorkers))
 
-	// Pipes for the frames, for stderr, and for whatever Python code prints, which the worker sees as file
-	// descriptor 3. They are not made by cmd because its Wait would close them, along with any result
-	// that the worker wrote before it exited and that was not read yet.
-	var readers, writers [3]*os.File
-	closeAll := func(files [3]*os.File) {
+	// The worker's ends of the pipes are its stdout, its stderr, and file descriptors 3 and 4, on which it
+	// writes and reads frames. Those are apart from stdout and stdin because Python code can use these before
+	// worker.py gets to run. The pipes are not made by cmd because its Wait would close them, along with any
+	// result that the worker wrote before it exited and that was not read yet.
+	var ours, theirs [4]*os.File
+	closeAll := func(files [4]*os.File) {
 		for _, f := range files {
 			_ = f.Close() // harmless if nil
 		}
 	}
-	for i := range readers {
+	for i := range ours {
 		var err error
-		readers[i], writers[i], err = os.Pipe()
+		ours[i], theirs[i], err = os.Pipe()
 		if err != nil {
-			closeAll(readers)
-			closeAll(writers)
+			closeAll(ours)
+			closeAll(theirs)
 			return nil, err
 		}
 	}
-	framesR, stderrR, printsR := readers[0], readers[1], readers[2]
-	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = writers[0], writers[1], writers[2:]
-	stdin, err := cmd.StdinPipe()
-	if err == nil {
-		err = cmd.Start()
-	}
-	closeAll(writers) // the child holds its own copies; ours would keep the readers from reaching EOF
+	ours[3], theirs[3] = theirs[3], ours[3] // the one that the worker reads
+	stdoutR, stderrR, framesR, framesW := ours[0], ours[1], ours[2], ours[3]
+	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = theirs[0], theirs[1], theirs[2:]
+	err := cmd.Start()
+	closeAll(theirs) // the child holds its own copies; ours would keep the readers from reaching EOF
 	if err != nil {
-		closeAll(readers)
+		closeAll(ours)
 		return nil, fmt.Errorf("start worker: %w", err)
 	}
 
 	w := &worker{
 		cmd:    cmd,
-		stdin:  stdin,
+		frames: framesW,
 		out:    newFrameQueue(),
 		loaded: make(chan error, 1),
 		exited: make(chan struct{}),
@@ -94,7 +93,7 @@ func (v *Venv) spawnWorker() (*worker, error) {
 	v.mu.Unlock()
 
 	var reading sync.WaitGroup
-	reading.Go(func() { _, _ = io.Copy(stdoutRW, printsR) })
+	reading.Go(func() { _, _ = io.Copy(stdoutRW, stdoutR) })
 	reading.Go(func() { _, _ = io.Copy(stderrRW, stderrR) })
 	reading.Go(func() { _ = readFrames(framesR, func(frame *inboundFrame) { v.dispatch(w, frame) }) })
 	drained := make(chan struct{})
@@ -109,11 +108,11 @@ func (v *Venv) spawnWorker() (*worker, error) {
 		case <-time.After(drainTimeout):
 		case <-v.closing.Done():
 		}
-		closeAll(readers)
+		closeAll(ours)
 	}
 	go v.waitLoop(w, drain)
 	go func() {
-		if err := w.out.writeTo(stdin); err != nil {
+		if err := w.out.writeTo(framesW); err != nil {
 			// The worker is gone or going. waitLoop fails its calls.
 			w.out.close(fmt.Errorf("%w: %v", ErrDied, err))
 		}
@@ -143,7 +142,7 @@ func (w *worker) load(ctx context.Context, sources []string) error {
 
 // kill ends the worker without waiting for it to exit.
 func (w *worker) kill() {
-	_ = w.stdin.Close()
+	_ = w.frames.Close()
 	_ = w.cmd.Process.Kill()
 }
 

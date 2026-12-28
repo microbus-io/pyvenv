@@ -10,7 +10,7 @@
 Run a Python virtual environment as an in-process worker for a Go program.
 
 `pyvenv` spawns one long-lived Python subprocess per `Venv`, talks to it over
-length-prefixed JSON frames on stdin/stdout, and exposes typed `Call`/`Await`
+length-prefixed JSON frames over pipes, and exposes typed `Call`/`Await`
 into named Python functions. The Go side stays in charge of all concerns
 (logging, tracing, retries, downstream calls); Python is a pure compute
 kernel. `Call` returns immediately with a `callID`; `Await(ctx, callID)`
@@ -170,7 +170,7 @@ Python → Go:
 {"type": "call_done", "callID": "<id>", "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
 ```
 
-Frames are exchanged over `worker.py`'s stdin/stdout. Output that Python code writes to stdout or stderr is kept apart from the frames and captured into per-stream ring buffers accessible via `TailStdOut` and `TailStdErr`. Python code that reads stdin sees end-of-file.
+Frames are exchanged over a pair of pipes, file descriptors 3 and 4 of `worker.py`. Output that Python code writes to stdout or stderr is captured into per-stream ring buffers accessible via `TailStdOut` and `TailStdErr`. Python code that reads stdin sees end-of-file.
 
 JSON has no representation for `NaN` or `Infinity`, so a Python function that returns one fails the call with a
 `ValueError`. Convert such values to `None` to receive them as JSON `null`.

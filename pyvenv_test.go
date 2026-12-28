@@ -1405,7 +1405,7 @@ func TestClose_DuringStart(t *testing.T) {
 	})
 }
 
-// TestWorker_ExitsOnEOF asserts the worker exits when its stdin closes, as happens when the Go program
+// TestWorker_ExitsOnEOF asserts the worker exits when its frames end, as happens when the Go program
 // dies, even with a call still running.
 func TestWorker_ExitsOnEOF(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"import time\ndef nap(args): time.sleep(60)\n"}})
@@ -1415,7 +1415,7 @@ func TestWorker_ExitsOnEOF(t *testing.T) {
 		t.Fatalf("Call: %v", err)
 	}
 	time.Sleep(200 * time.Millisecond) // let the call begin
-	_ = v.worker.stdin.Close()
+	_ = v.worker.frames.Close()
 	if err := v.Await(ctx, callID, nil); !errors.Is(err, ErrDied) {
 		t.Errorf("Await = %v, want ErrDied", err)
 	}
@@ -1732,7 +1732,7 @@ func TestStart_WaitHonorsCtx(t *testing.T) {
 	<-first
 }
 
-// TestWorker_ExitsOnEOFWhileLoading asserts the worker exits when its stdin closes while the sources are loading.
+// TestWorker_ExitsOnEOFWhileLoading asserts the worker exits when its frames end while the sources are loading.
 func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
 	requirePython3(t)
 	v := newVenv(t, Config{Sources: []string{slowSource}})
@@ -1743,9 +1743,9 @@ func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	v.mu.Lock()
-	stdin := v.worker.stdin
+	frames := v.worker.frames
 	v.mu.Unlock()
-	_ = stdin.Close()
+	_ = frames.Close()
 	if err := <-started; !errors.Is(err, ErrDied) {
 		t.Errorf("Start = %v, want ErrDied", err)
 	}
@@ -1866,5 +1866,54 @@ func TestNew_OutputBufferTooLarge(t *testing.T) {
 			_ = v.Close(context.Background())
 			t.Errorf("New with OutputBufferKB %d succeeded, want an error", kb)
 		}
+	}
+}
+
+// TestStart_StartupOutput asserts code that runs as Python starts, before worker.py does, can print and read
+// stdin without touching the frames. The import lines of a .pth file are such code.
+func TestStart_StartupOutput(t *testing.T) {
+	cfg := Config{BaseDir: t.TempDir(), Sources: []string{"def ok(args): return 7\n"}}
+	_ = startVenv(t, cfg).Close(context.Background())
+	sites, err := filepath.Glob(filepath.Join(cfg.BaseDir, "venv", "lib", "python*", "site-packages"))
+	if err != nil || len(sites) != 1 {
+		t.Fatalf("site-packages = %v, %v", sites, err)
+	}
+	hook := "import sys; print('startup banner', repr(sys.stdin.read()), flush=True)\n"
+	if err := os.WriteFile(filepath.Join(sites[0], "startup.pth"), []byte(hook), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v := newVenv(t, cfg)
+	ctx := testCtx(t, 15*time.Second)
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
+		t.Errorf("ok: %v", err)
+	}
+	if out := string(v.TailStdOut()); !strings.Contains(out, "startup banner ''") {
+		t.Errorf("TailStdOut = %q, want the startup banner", out)
+	}
+}
+
+// TestCall_MultiprocessingSpawn asserts a process that multiprocessing spawns, which imports worker.py again,
+// can print.
+func TestCall_MultiprocessingSpawn(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import multiprocessing
+def spawn(args):
+    p = multiprocessing.get_context("spawn").Process(target=print, args=("hello from the child",))
+    p.start()
+    p.join()
+    return p.exitcode
+`}})
+	var exitCode int
+	if err := v.CallAndAwait(testCtx(t, 20*time.Second), "spawn", nil, &exitCode); err != nil || exitCode != 0 {
+		t.Errorf("spawn = %d, %v, want 0; stderr: %s", exitCode, err, v.TailStdErr())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(string(v.TailStdOut()), "hello from the child") {
+		if time.Now().After(deadline) {
+			t.Fatalf("TailStdOut = %q, want the child's output", v.TailStdOut())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -16,7 +16,7 @@ limitations under the License.
 
 // Package pyvenv runs a Python virtual environment as an in-process worker for a Go program.
 // The Go side spawns one long-lived Python subprocess per Venv, talks to it over
-// length-prefixed JSON frames on stdin/stdout, and exposes typed Call/Await into named Python
+// length-prefixed JSON frames over pipes, and exposes typed Call/Await into named Python
 // functions.
 //
 // The module is framework-agnostic and has no third-party Go dependencies. The intended
