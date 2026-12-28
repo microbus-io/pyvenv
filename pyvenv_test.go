@@ -1700,3 +1700,18 @@ func TestWorker_ExitsOnEOF(t *testing.T) {
 		t.Errorf("Await = %v, want ErrDied", err)
 	}
 }
+
+// TestCall_UnprintableError asserts an exception whose __str__ raises still fails its call.
+func TestCall_UnprintableError(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`class Mute(Exception):
+    def __str__(self):
+        raise RuntimeError("no")
+def boom(args): raise Mute()
+`}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := v.CallAndAwait(ctx, "boom", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "Mute") {
+		t.Errorf("boom = %v, want it to fail with Mute", err)
+	}
+}

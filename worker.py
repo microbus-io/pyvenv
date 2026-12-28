@@ -71,9 +71,13 @@ def read_frame():
 
 
 def _err_payload(e):
+    try:
+        message = str(e)
+    except BaseException:  # raising here would leave the caller without a response
+        message = "<exception str() failed>"
     return {
         "errorType": type(e).__name__,
-        "errorMessage": str(e),
+        "errorMessage": message,
         "traceback": traceback.format_exc(),
     }
 
