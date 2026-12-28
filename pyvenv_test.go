@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"math/big"
@@ -1243,28 +1244,29 @@ exec sleep 30
 	if err := v.Start(ctx); err != nil {
 		t.Fatalf("Start after an interrupted one: %v", err)
 	}
-	if _, err := os.Stat(pipPath(venvDir)); err != nil {
+	if _, err := os.Stat(filepath.Join(venvDir, "bin", "pip")); err != nil {
 		t.Errorf("pip after the second Start: %v", err)
 	}
 }
 
-// TestStart_Requirements asserts Start installs the requirements, skips the install when they are
-// unchanged, and installs them again when the venv had to be created again.
-func TestStart_Requirements(t *testing.T) {
-	// Everything pip needs is in a local wheel
+// probeWheel makes a wheel of a package named pyvenvprobe, whose value function returns its major version, so that
+// pip has something to install offline.
+func probeWheel(t *testing.T, major int) string {
+	t.Helper()
 	t.Setenv("PIP_NO_INDEX", "1")
 	t.Setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
-	wheel := filepath.Join(t.TempDir(), "pyvenvprobe-1.0-py3-none-any.whl")
-	f, err := os.Create(wheel)
+	path := filepath.Join(t.TempDir(), fmt.Sprintf("pyvenvprobe-%d.0-py3-none-any.whl", major))
+	info := fmt.Sprintf("pyvenvprobe-%d.0.dist-info/", major)
+	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
 	for _, file := range [][2]string{
-		{"pyvenvprobe.py", "VALUE = 42\n"},
-		{"pyvenvprobe-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: pyvenvprobe\nVersion: 1.0\n"},
-		{"pyvenvprobe-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"},
-		{"pyvenvprobe-1.0.dist-info/RECORD", "pyvenvprobe.py,,\npyvenvprobe-1.0.dist-info/METADATA,,\npyvenvprobe-1.0.dist-info/WHEEL,,\npyvenvprobe-1.0.dist-info/RECORD,,\n"},
+		{"pyvenvprobe.py", fmt.Sprintf("VALUE = %d\n", major)},
+		{info + "METADATA", fmt.Sprintf("Metadata-Version: 2.1\nName: pyvenvprobe\nVersion: %d.0\n", major)},
+		{info + "WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"},
+		{info + "RECORD", "pyvenvprobe.py,,\n" + info + "METADATA,,\n" + info + "WHEEL,,\n" + info + "RECORD,,\n"},
 	} {
 		w, err := zw.Create(file[0])
 		if err != nil {
@@ -1277,40 +1279,46 @@ func TestStart_Requirements(t *testing.T) {
 	if err := errors.Join(zw.Close(), f.Close()); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
 
-	cfg := Config{
-		BaseDir:      t.TempDir(),
-		Requirements: []string{"# As in a requirements.txt", wheel + "  # a comment"},
+// checkProbe starts a Venv in dir with the requirements and asserts which version of pyvenvprobe it has.
+func checkProbe(t *testing.T, dir string, major int, requirements ...string) {
+	t.Helper()
+	v := startVenv(t, Config{
+		BaseDir:      dir,
+		Requirements: requirements,
 		Sources:      []string{"import pyvenvprobe\ndef value(args): return pyvenvprobe.VALUE\n"},
+	})
+	defer v.Close(context.Background())
+	var out int
+	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "value", nil, &out); err != nil || out != major {
+		t.Errorf("version = %d, %v, want %d", out, err, major)
 	}
-	check := func() {
-		t.Helper()
-		v := startVenv(t, cfg)
-		defer v.Close(context.Background())
-		var out int
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := v.CallAndAwait(ctx, "value", nil, &out); err != nil || out != 42 {
-			t.Errorf("value = %d, %v, want 42", out, err)
-		}
-	}
-	check()
+}
+
+// TestStart_Requirements asserts Start installs the requirements, skips the install when they are
+// unchanged, and installs them again when the venv had to be created again.
+func TestStart_Requirements(t *testing.T) {
+	wheel, dir := probeWheel(t, 1), t.TempDir()
+	requirements := []string{"# As in a requirements.txt", wheel + "  # a comment"}
+	checkProbe(t, dir, 1, requirements...)
 
 	// With the venv intact, pip is not run: it would fail without the wheel
 	hidden := wheel + ".hidden"
 	if err := os.Rename(wheel, hidden); err != nil {
 		t.Fatal(err)
 	}
-	check()
+	checkProbe(t, dir, 1, requirements...)
 	if err := os.Rename(hidden, wheel); err != nil {
 		t.Fatal(err)
 	}
 
 	// The marker of the prior install must not stop the install into a new venv
-	if err := os.RemoveAll(filepath.Join(cfg.BaseDir, "venv")); err != nil {
+	if err := os.RemoveAll(filepath.Join(dir, "venv")); err != nil {
 		t.Fatal(err)
 	}
-	check()
+	checkProbe(t, dir, 1, requirements...)
 }
 
 // TestCall_SmallOutputBuffer asserts output larger than the buffer neither fails nor blocks Python.
@@ -1969,4 +1977,16 @@ func TestClose_FromLogger(t *testing.T) {
 	if err := v.Close(testCtx(t, 10*time.Second)); err != nil {
 		t.Errorf("Close: %v", err)
 	}
+}
+
+// TestStart_CopiedBaseDir asserts the requirements are installed into the venv of a copied BaseDir, not into the
+// one that it was copied from.
+func TestStart_CopiedBaseDir(t *testing.T) {
+	wheel := probeWheel(t, 1)
+	original, copied := filepath.Join(t.TempDir(), "original"), filepath.Join(t.TempDir(), "copied")
+	_ = startVenv(t, Config{BaseDir: original}).Close(context.Background())
+	if out, err := exec.Command("cp", "-R", original, copied).CombinedOutput(); err != nil {
+		t.Fatalf("cp: %v: %s", err, out)
+	}
+	checkProbe(t, copied, 1, wheel)
 }

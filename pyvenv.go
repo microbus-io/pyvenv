@@ -456,7 +456,9 @@ func (v *Venv) installRequirements(ctx context.Context) error {
 	if err := os.WriteFile(pending, []byte(want), 0o644); err != nil {
 		return err
 	}
-	if err := v.run(ctx, pipPath(v.venvDir()), "install", "-r", pending); err != nil {
+	// Not bin/pip, a script with the absolute path of the venv that it was made in, which in a copy of that venv
+	// is the wrong one
+	if err := v.run(ctx, pythonPath(v.venvDir()), "-m", "pip", "install", "-r", pending); err != nil {
 		return err
 	}
 	_ = os.Rename(pending, v.metaPath(requirementsMarker))
@@ -902,10 +904,6 @@ func formatLog(level string, msg string, kv []any) string {
 
 func pythonPath(venvDir string) string {
 	return filepath.Join(venvDir, "bin", "python")
-}
-
-func pipPath(venvDir string) string {
-	return filepath.Join(venvDir, "bin", "pip")
 }
 
 func venvBinaryExists(venvDir string) bool {
