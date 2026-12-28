@@ -2008,3 +2008,23 @@ func TestStart_IndirectRequirements(t *testing.T) {
 		checkProbe(t, dir, i+1, "${PYVENV_PROBE_WHEEL}")
 	}
 }
+
+// TestCall_PatchedJSON asserts Python code that replaces json.dumps doesn't affect the frames, and that a response
+// that can't be written at all ends the worker rather than leave the caller waiting.
+func TestCall_PatchedJSON(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import json
+json.dumps = lambda *args, **kwargs: b"{}"
+def ok(args): return 7
+def sabotage(args):
+    def encode(self, obj): raise RuntimeError("no")
+    json.JSONEncoder.encode = encode
+`}})
+	ctx := testCtx(t, 10*time.Second)
+	var out int
+	if err := v.CallAndAwait(ctx, "ok", nil, &out); err != nil || out != 7 {
+		t.Fatalf("ok = %d, %v, want 7", out, err)
+	}
+	if err := v.CallAndAwait(ctx, "sabotage", nil, nil); !errors.Is(err, ErrDied) {
+		t.Errorf("sabotage = %v, want ErrDied", err)
+	}
+}

@@ -51,9 +51,14 @@ def open_frames():
     _frames_in = os.fdopen(4, "rb")
 
 
+# Kept from any change that Python code makes to the json module
+_dumps = json.dumps
+_loads = json.loads
+
+
 def write_frame(obj):
     # NaN and Infinity are not valid JSON and the Go side would drop the frame, so raise instead.
-    data = json.dumps(obj, default=str, allow_nan=False).encode("utf-8")
+    data = _dumps(obj, default=str, allow_nan=False).encode("utf-8")
     with _frames_out_lock:
         _frames_out.write(struct.pack(">I", len(data)))
         _frames_out.write(data)
@@ -76,7 +81,7 @@ _CALL_PREFIX = re.compile(rb'\{"type":"call","callID":"([0-9a-f]+)"')
 
 def decode_frame(body):
     try:
-        return json.loads(body)
+        return _loads(body)
     except Exception as e:
         # Python refuses some valid JSON, such as an integer of thousands of digits or very deep nesting. Only
         # the call that sent it should fail.
@@ -146,7 +151,14 @@ def run_call(call_id, func_name, args):
         # The result goes last, so that the Go side knows the callID if it can't decode the result.
         write_frame({"type": "call_done", "callID": call_id, "ok": True, "result": func(args)})
     except BaseException as e:  # including SystemExit
-        fail_call(call_id, e)
+        try:
+            fail_call(call_id, e)
+        except BaseException:
+            # Without a response the caller would wait for good. The end of the worker fails its calls.
+            try:
+                traceback.print_exc()
+            finally:
+                os._exit(1)
 
 
 def main():
