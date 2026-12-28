@@ -307,6 +307,11 @@ delivered even when ctx has no time left.
   file descriptor 0 at `/dev/null`, so `input()` raises `EOFError` and a subprocess that inherits
   stdin sees EOF. Otherwise either could block on the pipe or swallow a frame.
 
+- **The worker ends with `os._exit`, so `atexit` handlers don't run.** It does so when its stdin
+  closes, which is how it learns that the Go program is gone. A normal exit joins the executor's
+  threads, so a call that never ends would keep an orphaned worker running forever. `Close` kills
+  the worker anyway, so handlers could not be relied on before either.
+
 - **`Start` does not pre-warm the worker for tests.** Each test that spins up a `Venv` pays
   the full bootstrap cost (`python3 -m venv` is ~1s on a fast Mac, slower on Linux). Tests
   that don't need a real venv use the unit-test entry points (`TestNew_*`, `TestCall_NotReady`,

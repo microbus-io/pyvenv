@@ -143,8 +143,11 @@ def main():
                     "errorType": "ProtocolError",
                     "errorMessage": "unknown frame type %r" % t,
                 })
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)
+    # The Go side is gone. A normal exit would wait for the running calls, which may never end.
+    os._exit(0)
 
 
 if __name__ == "__main__":

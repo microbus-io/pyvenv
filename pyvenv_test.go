@@ -1683,3 +1683,20 @@ func TestClose_DuringStart(t *testing.T) {
 		})
 	})
 }
+
+// TestWorker_ExitsOnEOF asserts the worker exits when its stdin closes, as happens when the Go program
+// dies, even with a call still running.
+func TestWorker_ExitsOnEOF(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"import time\ndef nap(args): time.sleep(60)\n"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	callID, err := v.Call(ctx, "nap", nil)
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond) // let the call begin
+	_ = v.stdin.Close()
+	if err := v.Await(ctx, callID, nil); !errors.Is(err, ErrDied) {
+		t.Errorf("Await = %v, want ErrDied", err)
+	}
+}
