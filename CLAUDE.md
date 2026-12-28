@@ -297,8 +297,8 @@ delivered even when ctx has no time left.
 
 - **`hasPython3` skips, doesn't fail.** Tests that need a real Python skip when `python3 -m
   venv --help` fails, so the suite stays green on minimal CI images without `python3-venv`.
-  An accidental skip in a real CI is annoying — verify locally with `go test ./...` showing
-  the integration tests are PASS not SKIP.
+  The CI workflow runs the same check as a step of its own, so there a missing `venv` fails the
+  job. Locally, `go test -v ./...` shows whether the integration tests are PASS or SKIP.
 
 - **`Logger` uses `LogInfo` / `LogError` rather than slog-style `Info` / `Error`.** The
   `Log`-prefixed names match a common framework convention (so a structured-logger value from
