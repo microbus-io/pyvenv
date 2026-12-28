@@ -105,7 +105,9 @@ and `StateDied` (when the subprocess exits without a `Close`). It does **not** f
 
 The rule is enforced in `waitLoop`: it checks `state != stateReady` before firing `StateDied`.
 A subprocess that dies during Start (e.g. ctx timeout before the ready frame arrives) is
-treated as a Start failure, not as an unexpected death. Whichever path runs first — Start
+treated as a Start failure, not as an unexpected death. `Start` watches the subprocess's exit
+(`workerExit`) alongside the frames it waits for, so it returns an error that wraps `ErrDied` at
+once, rather than when its ctx ends. Whichever path runs first — Start
 returning an error, or waitLoop observing the exit — wins; the other path sees a non-Ready
 state and stays quiet.
 

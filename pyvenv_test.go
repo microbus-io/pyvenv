@@ -1454,3 +1454,42 @@ func TestClose_BaseDir(t *testing.T) {
 		t.Errorf("venv was created again rather than reused (err %v)", err)
 	}
 }
+
+// TestStart_WorkerExits asserts Start returns when the worker exits while loading the sources, rather than
+// waiting for ctx to end.
+func TestStart_WorkerExits(t *testing.T) {
+	hasPython3(t)
+	v, err := New(Config{Sources: []string{"import os\nos._exit(3)\n"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	err = v.Start(ctx)
+	if !errors.Is(err, ErrDied) || !strings.Contains(err.Error(), "exit status 3") {
+		t.Errorf("Start = %v, want ErrDied with exit status 3", err)
+	}
+}
+
+// TestStart_AfterDeath asserts a Venv whose worker died can be started again and called.
+func TestStart_AfterDeath(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import os
+def die(args): os._exit(1)
+def ok(args): return 7
+`}})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for range 2 {
+		if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+			t.Fatalf("die = %v, want ErrDied", err)
+		}
+		if err := v.Start(ctx); err != nil {
+			t.Fatalf("Start after death: %v", err)
+		}
+		var out int
+		if err := v.CallAndAwait(ctx, "ok", nil, &out); err != nil || out != 7 {
+			t.Fatalf("ok = %d, %v, want 7", out, err)
+		}
+	}
+}

@@ -238,6 +238,13 @@ type callEntry struct {
 	completedAt time.Time  // when result was stored; used for TTL eviction
 }
 
+// workerExit reports the exit of one worker subprocess. err is set before done is closed, and wraps
+// [ErrDied].
+type workerExit struct {
+	done chan struct{}
+	err  error
+}
+
 type opResult struct {
 	ok      bool
 	errMsg  string
@@ -427,26 +434,40 @@ func (v *Venv) doStart(ctx context.Context) error {
 		_, _ = io.Copy(stderrRW, stderr)
 	}()
 	go v.readLoop(stdout)
-	go v.waitLoop(cmd)
+	exit := &workerExit{done: make(chan struct{})}
+	go v.waitLoop(cmd, exit)
 
-	// Wait for worker's ready frame.
-	if err := v.waitReady(ctx); err != nil {
-		// Kill the partially-spawned worker so its goroutines exit cleanly.
+	// abandon kills the partially-started worker and waits for it to exit, so that none of it is left
+	// to interfere with the worker of a retry.
+	abandon := func() {
 		_ = stdin.Close()
 		_ = cmd.Process.Kill()
+		<-exit.done
+	}
+
+	// Wait for worker's ready frame.
+	if err := v.waitReady(ctx, exit); err != nil {
+		abandon()
 		return fmt.Errorf("waiting for worker ready: %w", err)
 	}
 
 	// Load embedded sources via one Define frame.
 	if joined := strings.Join(v.cfg.Sources, "\n"); joined != "" {
-		if err := v.define(ctx, joined); err != nil {
-			_ = stdin.Close()
-			_ = cmd.Process.Kill()
+		if err := v.define(ctx, joined, exit); err != nil {
+			abandon()
 			return fmt.Errorf("define sources: %w", err)
 		}
 	}
 
+	// waitLoop closes exit.done before it takes the lock to look at the state, so a worker that exits
+	// around now is seen either here or there.
 	v.mu.Lock()
+	select {
+	case <-exit.done:
+		v.mu.Unlock()
+		return fmt.Errorf("start worker: %w", exit.err)
+	default:
+	}
 	v.state = stateReady
 	v.mu.Unlock()
 	v.fireLiveness(StateReady, nil)
@@ -463,10 +484,15 @@ func (v *Venv) readLoop(r io.Reader) {
 // before Ready is treated as a Start failure and surfaces via Start's return error rather
 // than via the liveness callback (no point telling the caller "it died" when they were
 // never told "it was ready").
-func (v *Venv) waitLoop(cmd *exec.Cmd) {
-	waitErr := cmd.Wait()
+func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit) {
+	diedErr := ErrDied
+	if waitErr := cmd.Wait(); waitErr != nil {
+		diedErr = fmt.Errorf("%w: %v", ErrDied, waitErr)
+	}
+	exit.err = diedErr
+	close(exit.done)
 	v.mu.Lock()
-	if v.state == stateClosed || v.state != stateReady {
+	if v.state != stateReady {
 		v.mu.Unlock()
 		return
 	}
@@ -476,10 +502,6 @@ func (v *Venv) waitLoop(cmd *exec.Cmd) {
 	// Mark all pending calls as died. Entries remain in the map so a waiter still parked on
 	// Await sees ErrDied via the consume path; a TTL pass eventually reaps any that no one
 	// Awaits.
-	diedErr := ErrDied
-	if waitErr != nil {
-		diedErr = fmt.Errorf("%w: %v", ErrDied, waitErr)
-	}
 	v.pendingMu.Lock()
 	for _, entry := range v.calls {
 		select {
@@ -550,19 +572,21 @@ func (v *Venv) workerReady() chan struct{} {
 	return v.workerReadyCh
 }
 
-// waitReady blocks until the worker's ready frame arrives or ctx expires.
-func (v *Venv) waitReady(ctx context.Context) error {
+// waitReady blocks until the worker's ready frame arrives, the worker exits, or ctx expires.
+func (v *Venv) waitReady(ctx context.Context, exit *workerExit) error {
 	select {
 	case <-v.workerReady():
 		return nil
+	case <-exit.done:
+		return exit.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
 // define sends one define frame carrying the concatenated Python source and waits for the
-// matching op_done frame.
-func (v *Venv) define(ctx context.Context, code string) error {
+// matching op_done frame. It returns early if the worker exits.
+func (v *Venv) define(ctx context.Context, code string, exit *workerExit) error {
 	opID := randID()
 	ch := make(chan opResult, 1)
 
@@ -590,6 +614,8 @@ func (v *Venv) define(ctx context.Context, code string) error {
 			return fmt.Errorf("define failed: %s: %s", res.errType, res.errMsg)
 		}
 		return nil
+	case <-exit.done:
+		return exit.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
