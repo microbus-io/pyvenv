@@ -107,3 +107,20 @@ func TestStart_CtxEndsSubprocesses(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestCall_AfterInterrupt asserts the worker outlives a SIGINT, which a Ctrl-C in the terminal sends to it
+// as well as to the Go program.
+func TestCall_AfterInterrupt(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"import time\ndef nap(args):\n    time.sleep(1)\n    return 1\n"}})
+	if err := v.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := v.CallAndAwait(ctx, "nap", nil, nil); err != nil {
+		t.Errorf("call after SIGINT: %v", err)
+	}
+	if !v.Ready() {
+		t.Error("Ready = false after SIGINT")
+	}
+}

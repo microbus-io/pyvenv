@@ -19,11 +19,16 @@
 import argparse
 import json
 import os
+import signal
 import struct
 import sys
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+
+# A Ctrl-C in the terminal reaches every process of the Go program's group. Whether to stop on it is up to
+# the Go program, which may want to finish its calls first; the worker exits when its stdin closes.
+signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 GLOBALS = {}
 _stdout_lock = threading.Lock()
