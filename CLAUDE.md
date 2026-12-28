@@ -73,7 +73,7 @@ Embedding means the Go binary and the worker that runs in the venv are atomicall
 version. Bumping the Go module bumps both halves of the protocol. No semver coordination, no
 "pip install failed because the worker package wasn't on the mirror" failure mode.
 
-The size cost is ~3 KB embedded; negligible.
+The size cost is under 10 KB embedded; negligible.
 
 ### Why `Start` is serialized via a lock
 
@@ -250,7 +250,8 @@ serialization in Python beyond what the user's function itself imposes.
 
 ### Zero external dependencies
 
-`go.mod` has only the standard library. This is a deliberate constraint:
+The package imports only the standard library. (`go.mod` lists `copyrighter`, a build tool that no code
+imports.) This is a deliberate constraint:
 
 - The module is consumable from any Go project without dragging in a transitive web.
 - Vendoring is trivial.

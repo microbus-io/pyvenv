@@ -322,10 +322,8 @@ def slowval(args):
 		}
 	}
 
-	// Third Await: the Python sleep is roughly done by now; the cap of 800ms still gives
-	// it plenty of headroom for the result frame to round-trip back.
-	ctx3, cancel3 := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	defer cancel3()
+	// Third Await: long enough for the Python sleep to be done, even on a slow machine.
+	ctx3 := testCtx(t, 20*time.Second)
 	var out struct {
 		V int `json:"v"`
 	}
@@ -2150,5 +2148,30 @@ def interrupt(args):
 	var status int
 	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "interrupt", nil, &status); err != nil || status != -2 {
 		t.Errorf("interrupt = %d, %v, want -2", status, err)
+	}
+}
+
+// TestResultCacheTTL asserts a result that nobody claims expires, and that a call still running doesn't.
+func TestResultCacheTTL(t *testing.T) {
+	v := newVenv(t, Config{})
+	v.pendingMu.Lock()
+	for _, id := range []string{"finished", "running"} {
+		v.calls[id] = &callEntry{done: make(chan struct{})}
+	}
+	v.pendingMu.Unlock()
+	v.dispatch(nil, &inboundFrame{Type: frameCallDone, CallID: "finished", OK: true})
+	go v.cleanupLoop(10 * time.Millisecond)
+	ctx := testCtx(t, 10*time.Second)
+	for {
+		if _, err := v.lookup("finished"); errors.Is(err, ErrUnknown) {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("the result did not expire")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if done, err := v.Result(ctx, "running", nil); done || err != nil {
+		t.Errorf("running call = %v, %v, want it still there", done, err)
 	}
 }

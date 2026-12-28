@@ -56,6 +56,9 @@ func encodeFrame(obj any) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal frame: %w", err)
 	}
+	if uint64(len(body)) > math.MaxUint32 {
+		return nil, fmt.Errorf("a frame of %d bytes is too large", len(body))
+	}
 	frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(body)), uint32(len(body)))
 	return append(frame, body...), nil
 }

@@ -48,7 +48,9 @@ limitations under the License.
 //
 //  3. Call into Python and Await the result:
 //     callID, err := v.Call(ctx, "embed", map[string]any{"text": "hello"})
-//     var out struct{ Vector []float64 }
+//     var out struct {
+//     Vector []float64 `json:"vector"`
+//     }
 //     err = v.Await(ctx, callID, &out)
 //
 //     Or use the synchronous convenience helper:
@@ -805,7 +807,7 @@ func (v *Venv) Ready() bool {
 	return v.state == stateReady
 }
 
-// TailStdOut returns the most recent stdout from the worker, up to 2 * OutputBufferKB bytes.
+// TailStdOut returns the most recent stdout from the worker, up to 2 * OutputBufferKB KB.
 // Pull-based; cheap. Returns nil before Start and after Close.
 func (v *Venv) TailStdOut() []byte {
 	v.mu.Lock()
@@ -831,7 +833,7 @@ func (v *Venv) TailStdErr() []byte {
 // Close kills the subprocess, closes the ring writers, and marks the Venv terminal. It removes
 // the temp directory that New created, but not a [Config.BaseDir] that the caller set. A Start in
 // progress is interrupted and returns [ErrClosed]. In-flight Await returns [ErrClosed].
-// Results that were not claimed are dropped.
+// Results that were not claimed are dropped. Subprocesses that Python code started are not killed.
 //
 // Idempotent. A Close while another is in progress waits for it to finish, or returns ctx.Err() if ctx
 // ends first.

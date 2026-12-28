@@ -120,7 +120,7 @@ one that `multiprocessing` spawns, can't unpickle them.
 | `Poll` | Wait for most of ctx's remaining time, then report. Returns `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, and `(false, nil)` if the call is still running when the window ends, without consuming it. A ctx with no deadline is waited on in full. Use it when a deadline-bounded caller must hand the wait on, such as a workflow task that retries. |
 | `Result` | Non-blocking peek. Returns `(false, nil)` while the call is in flight, `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, `(false, ErrUnknown)` when the callID is unknown. |
 | `CallAndAwait` | Convenience: `Call` followed by `Await` on the same goroutine. Synchronous shape. If ctx ends first, the result is discarded. |
-| `Close` | Kill the subprocess, wake parked Awaits and interrupt a `Start` in progress, all with `ErrClosed`. Drop unclaimed results. Remove the venv on disk, unless `Config.BaseDir` was set, in which case it is kept for reuse. Idempotent. |
+| `Close` | Kill the subprocess, wake parked Awaits and interrupt a `Start` in progress, all with `ErrClosed`. Drop unclaimed results. Subprocesses that Python code started are not killed. Remove the venv on disk, unless `Config.BaseDir` was set, in which case it is kept for reuse. Idempotent. |
 
 `Start` is safe to call again after `StateDied`. The on-disk venv is reused, `pip install` is skipped if requirements are unchanged, and a fresh worker is spawned.
 
@@ -239,7 +239,7 @@ ends.
 
 Each `Venv` has rolling stdout and stderr buffers on disk under
 `BaseDir/meta/`. `TailStdOut()` and `TailStdErr()` return up to
-`2 * OutputBufferKB` bytes of recent output. Pull-based: callers only pay
+`2 * OutputBufferKB` KB of recent output. Pull-based: callers only pay
 for output they actually fetch.
 
 The traceback of a Python exception that fails a `Call` or `Start` is written to
