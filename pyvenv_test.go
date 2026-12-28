@@ -1640,3 +1640,46 @@ func TestCall_RacesClose(t *testing.T) {
 	_ = v.Close(context.Background())
 	wg.Wait()
 }
+
+// TestClose_DuringStart asserts Close interrupts a Start in progress, at any stage of it, and leaves
+// nothing behind.
+func TestClose_DuringStart(t *testing.T) {
+	hasPython3(t)
+	closeWhen := func(t *testing.T, reached func(v *Venv) bool) {
+		t.Helper()
+		v, err := New(Config{Sources: []string{"import time\ntime.sleep(30)\n"}})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		started := make(chan error, 1)
+		go func() { started <- v.Start(context.Background()) }()
+		deadline := time.Now().Add(20 * time.Second)
+		for !reached(v) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := v.Close(context.Background()); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
+			t.Errorf("BaseDir after Close: %v, want it removed", err)
+		}
+		select {
+		case err := <-started:
+			if !errors.Is(err, ErrClosed) {
+				t.Errorf("Start = %v, want ErrClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after Close")
+		}
+	}
+	t.Run("CreatingVenv", func(t *testing.T) {
+		closeWhen(t, func(v *Venv) bool { return venvBinaryExists(filepath.Join(v.cfg.BaseDir, "venv")) })
+	})
+	t.Run("LoadingSources", func(t *testing.T) {
+		closeWhen(t, func(v *Venv) bool {
+			v.pendingMu.Lock()
+			defer v.pendingMu.Unlock()
+			return v.pendingOp != ""
+		})
+	})
+}

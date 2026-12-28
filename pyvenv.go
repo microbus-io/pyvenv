@@ -178,6 +178,7 @@ type Venv struct {
 	mu       sync.Mutex
 	state    venvState
 	cmd      *exec.Cmd
+	exit     *workerExit // the exit of cmd
 	stdin    io.WriteCloser
 	out      *frameQueue // frames on their way to the current worker; closed when it exits
 	stdoutRW *ringWriter
@@ -199,6 +200,10 @@ type Venv struct {
 	stopCleanup chan struct{}
 
 	closed atomic.Bool
+
+	// closing is canceled by Close, to interrupt a Start in progress.
+	closing       context.Context
+	cancelClosing context.CancelFunc
 }
 
 type venvState int
@@ -273,10 +278,14 @@ func New(cfg Config) (*Venv, error) {
 		}
 		cfg.BaseDir = dir
 	}
+	closing, cancelClosing := context.WithCancel(context.Background())
 	return &Venv{
 		cfg:         cfg,
 		ownsBaseDir: ownsBaseDir,
 		calls:       map[string]*callEntry{},
+
+		closing:       closing,
+		cancelClosing: cancelClosing,
 	}, nil
 }
 
@@ -305,11 +314,19 @@ func (v *Venv) Start(ctx context.Context) error {
 	v.workerReadyCh = make(chan struct{})
 	v.mu.Unlock()
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(v.closing, cancel)
+	defer stop()
+
 	err := v.doStart(ctx)
 	if err != nil {
 		v.mu.Lock()
 		v.state = stateInit
 		v.mu.Unlock()
+		if v.closed.Load() {
+			return ErrClosed
+		}
 	}
 	return err
 }
@@ -415,8 +432,10 @@ func (v *Venv) doStart(ctx context.Context) error {
 	}
 
 	out := newFrameQueue()
+	exit := &workerExit{done: make(chan struct{})}
 	v.mu.Lock()
 	v.cmd = cmd
+	v.exit = exit
 	v.stdin = stdin
 	v.out = out
 	stdoutRW := v.stdoutRW
@@ -446,7 +465,6 @@ func (v *Venv) doStart(ctx context.Context) error {
 		_, _ = io.Copy(stderrRW, stderr)
 	}()
 	go v.readLoop(stdout)
-	exit := &workerExit{done: make(chan struct{})}
 	go v.waitLoop(cmd, exit, out)
 	go func() {
 		if err := out.writeTo(stdin); err != nil {
@@ -970,14 +988,22 @@ func (v *Venv) TailStdErr() []byte {
 }
 
 // Close kills the subprocess, closes the ring writers, and marks the Venv terminal. It removes
-// the temp directory that New created, but not a [Config.BaseDir] that the caller set. In-flight Await returns [ErrClosed]. Idempotent.
+// the temp directory that New created, but not a [Config.BaseDir] that the caller set. A Start in
+// progress is interrupted and returns [ErrClosed]. In-flight Await returns [ErrClosed]. Idempotent.
 func (v *Venv) Close(ctx context.Context) error {
 	if !v.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	// Interrupt a Start in progress and wait for it to return, so that it can't go on to spawn a worker
+	// or to write to BaseDir after they are cleaned up here. A Start from now on returns ErrClosed.
+	v.cancelClosing()
+	v.startMu.Lock()
+	defer v.startMu.Unlock()
+
 	v.mu.Lock()
 	v.state = stateClosed
 	cmd := v.cmd
+	exit := v.exit
 	stdin := v.stdin
 	out := v.out
 	stdoutRW := v.stdoutRW
@@ -1028,6 +1054,13 @@ func (v *Venv) Close(ctx context.Context) error {
 	}
 	v.pendingMu.Unlock()
 
+	// A worker that is still exiting could write to BaseDir while it is removed
+	if exit != nil {
+		select {
+		case <-exit.done:
+		case <-ctx.Done():
+		}
+	}
 	if v.ownsBaseDir {
 		_ = os.RemoveAll(baseDir)
 	}

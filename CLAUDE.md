@@ -94,6 +94,10 @@ The cost: a goroutine calling `Start` while another is mid-`Start` blocks until 
 finishes. That's the right behavior — there's no useful work for two concurrent Start calls
 to do anyway.
 
+`Close` takes `startMu` too, after canceling the ctx of a Start in progress. Without it, Close
+could tear down the rings and `BaseDir` under a running Start, which would then spawn a worker
+that nothing owns.
+
 ### LivenessCallback is asymmetric on purpose
 
 The callback fires for two async transitions only: `StateReady` (after a successful Start)
