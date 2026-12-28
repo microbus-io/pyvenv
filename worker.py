@@ -17,9 +17,12 @@
 # ThreadPoolExecutor, and writes response frames to another pipe.
 
 import argparse
+import datetime
+import decimal
 import json
 import linecache
 import os
+import pathlib
 import queue
 import re
 import signal
@@ -28,6 +31,7 @@ import sys
 import threading
 import traceback
 import types
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 # The sources run in a module of their own, one that can be imported, so that pickle finds the classes and
@@ -56,9 +60,17 @@ _dumps = json.dumps
 _loads = json.loads
 
 
+def _encode_other(obj):
+    # Types that have an evident text form. Anything else, such as a coroutine that was not awaited or an array, would
+    # turn into text that only looks like a result.
+    if isinstance(obj, (datetime.date, datetime.time, decimal.Decimal, pathlib.PurePath, uuid.UUID)):
+        return str(obj)
+    raise TypeError("a value of type %s can't be returned as JSON" % type(obj).__name__)
+
+
 def write_frame(obj):
     # NaN and Infinity are not valid JSON and the Go side would drop the frame, so raise instead.
-    data = _dumps(obj, default=str, allow_nan=False).encode("utf-8")
+    data = _dumps(obj, default=_encode_other, allow_nan=False).encode("utf-8")
     with _frames_out_lock:
         _frames_out.write(struct.pack(">I", len(data)))
         _frames_out.write(data)

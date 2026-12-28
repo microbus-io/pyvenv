@@ -2090,3 +2090,30 @@ func TestStart_BaseDirInUse(t *testing.T) {
 		t.Errorf("Start of the second after the first closed: %v", err)
 	}
 }
+
+// TestCall_NonJSONResult asserts the few types with an evident text form arrive as text, and that any other that
+// JSON doesn't have fails the call.
+func TestCall_NonJSONResult(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import datetime, decimal, pathlib, uuid
+def text(args):
+    return [datetime.date(2026, 1, 2), decimal.Decimal("1.50"), pathlib.Path("/a/b"), uuid.UUID(int=0)]
+async def coroutine(args): return 1
+def generator(args): yield 1
+def set_(args): return {1, 2}
+def bytes_(args): return {"nested": b"ab"}
+def object_(args): return object()
+`}})
+	ctx := testCtx(t, 10*time.Second)
+	var out []string
+	if err := v.CallAndAwait(ctx, "text", nil, &out); err != nil {
+		t.Fatalf("text: %v", err)
+	}
+	if want := []string{"2026-01-02", "1.50", "/a/b", "00000000-0000-0000-0000-000000000000"}; !reflect.DeepEqual(out, want) {
+		t.Errorf("text = %q, want %q", out, want)
+	}
+	for _, fn := range []string{"coroutine", "generator", "set_", "bytes_", "object_"} {
+		if err := v.CallAndAwait(ctx, fn, nil, nil); err == nil || !strings.Contains(err.Error(), "TypeError") {
+			t.Errorf("%s = %v, want a TypeError", fn, err)
+		}
+	}
+}

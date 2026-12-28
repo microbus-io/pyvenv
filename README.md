@@ -175,6 +175,10 @@ Frames are exchanged over a pair of pipes, file descriptors 3 and 4 of `worker.p
 JSON has no representation for `NaN` or `Infinity`, so a Python function that returns one fails the call with a
 `ValueError`. Convert such values to `None` to receive them as JSON `null`.
 
+Of the types that JSON doesn't have, dates, times, `Decimal`, `UUID` and `pathlib` paths are converted with `str()`.
+Any other, such as a set, `bytes`, a NumPy array or scalar, a generator or the coroutine of an `async` function, fails
+the call with a `TypeError`. Convert it in the Python function, such as with `.tolist()`.
+
 The arguments and the result are encoded with `encoding/json/v2`:
 
 - The names in a result match the `json` tags of the Go type exactly, case included.
