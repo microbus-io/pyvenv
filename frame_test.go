@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json/jsontext"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -37,7 +38,8 @@ func TestNormalizeFloats(t *testing.T) {
 		{`1e400`, `1e400`},
 		{`[1.152921504606847e+18, -9.223372036854775808e18, 1e21]`, `[1152921504606846976,-9223372036854775808,1e+21]`},
 		{`[{"x": -0.0}]`, `[{"x":-0}]`},
-		{`{"1": "a", "2": 2.0, "1": "b"}`, `{"1":"b","2":2}`},
+		{`{"1": "a", "2": 2.0, "1": "b"}`, `{"2":2,"1":"b"}`},
+		{`{"a": 1, "b": {"c": 1, "c": 2}, "a": 3, "d": 4, "a": 5, "e": 6}`, `{"b":{"c":2},"d":4,"a":5,"e":6}`},
 		{`{"a": 1, "\u0061": 2}`, `{"a":2}`},
 		{`[[], {}, {"a": {"x": 1}, "a": {"y": [1.0, 9007199254740993]}}]`, `[[],{},{"a":{"y":[1,9007199254740993]}}]`},
 	}
@@ -91,5 +93,30 @@ func TestReadFrames_InvalidResultKeepsFrame(t *testing.T) {
 	}
 	if len(malformed) != 2 || malformed[0] != ":" || malformed[1] != "call_done:d" {
 		t.Errorf("malformed frames = %q, want an unidentified one and call_done:d", malformed)
+	}
+}
+
+// TestNormalizeFloats_DuplicateNameAllocs asserts a duplicate name doesn't multiply the memory that a nested
+// result takes.
+func TestNormalizeFloats_DuplicateNameAllocs(t *testing.T) {
+	const depth = 160
+	nest := func(inner string) jsontext.Value {
+		return jsontext.Value(strings.Repeat(`{"a":[`, depth) + inner + strings.Repeat(`]}`, depth))
+	}
+	allocated := func(value jsontext.Value) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := normalizeFloats(value)
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	filler := `"` + strings.Repeat("x", 512<<10) + `"`
+	without := allocated(nest(`{"k":1,"l":` + filler + `}`))
+	with := allocated(nest(`{"k":1,"k":2,"l":` + filler + `}`))
+	if with > 5*without {
+		t.Errorf("allocated %d bytes with a duplicate name and %d without", with, without)
 	}
 }

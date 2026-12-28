@@ -167,7 +167,8 @@ func readFrames(r io.Reader, onFrame func(*inboundFrame)) error {
 func normalizeFloats(value jsontext.Value) (jsontext.Value, error) {
 	out, err := rewriteFloats(value)
 	if errors.Is(err, jsontext.ErrDuplicateName) {
-		value, err = dropDuplicateNames(jsontext.NewDecoder(bytes.NewReader(value), jsontext.AllowDuplicateNames(true)))
+		dec := jsontext.NewDecoder(bytes.NewReader(value), jsontext.AllowDuplicateNames(true))
+		value, err = appendUniqueNames(make([]byte, 0, len(value)), dec)
 		if err != nil {
 			return nil, err
 		}
@@ -218,63 +219,78 @@ func rewriteFloats(value jsontext.Value) (jsontext.Value, error) {
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }
 
-// dropDuplicateNames reads the next value from dec, keeping only the last value of a name that an object
-// repeats. The decoder must allow duplicate names. Decoding with duplicates allowed is not a substitute,
-// because it merges the values of a repeated name when they are objects.
-func dropDuplicateNames(dec *jsontext.Decoder) (jsontext.Value, error) {
+// appendUniqueNames reads the next value from dec and appends it to dst, keeping only the last value of a name
+// that an object repeats. The decoder must allow duplicate names. Decoding with duplicates allowed is not a
+// substitute, because it merges the values of a repeated name when they are objects.
+//
+// The whole value goes into one buffer, in which an object with a repeated name is compacted in place, so
+// that nesting doesn't multiply the memory it takes.
+func appendUniqueNames(dst []byte, dec *jsontext.Decoder) ([]byte, error) {
 	kind := dec.PeekKind()
 	if kind != '{' && kind != '[' {
 		value, err := dec.ReadValue()
-		return value.Clone(), err
+		return append(dst, value...), err
 	}
 	_, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
 	}
-	var names []string
-	members := map[string]jsontext.Value{}
-	out := jsontext.Value{byte(kind)}
+	dst = append(dst, byte(kind))
+	type member struct {
+		name       string
+		start, end int // of the name and value in dst
+	}
+	var members []member
+	base := len(dst)
 	for dec.PeekKind() != '}' && dec.PeekKind() != ']' {
-		if kind == '[' {
-			elem, err := dropDuplicateNames(dec)
+		if len(dst) > base {
+			dst = append(dst, ',')
+		}
+		m := member{start: len(dst)}
+		if kind == '{' {
+			tok, err := dec.ReadToken()
 			if err != nil {
 				return nil, err
 			}
-			if len(out) > 1 {
-				out = append(out, ',')
+			m.name = tok.String()
+			dst, err = jsontext.AppendQuote(dst, m.name)
+			if err != nil {
+				return nil, err
 			}
-			out = append(out, elem...)
-			continue
+			dst = append(dst, ':')
 		}
-		tok, err := dec.ReadToken()
+		dst, err = appendUniqueNames(dst, dec)
 		if err != nil {
 			return nil, err
 		}
-		name := tok.String()
-		member, err := dropDuplicateNames(dec)
-		if err != nil {
-			return nil, err
+		if kind == '{' {
+			m.end = len(dst)
+			members = append(members, m)
 		}
-		if _, ok := members[name]; !ok {
-			names = append(names, name)
-		}
-		members[name] = member
 	}
 	end, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
 	}
-	endKind := end.Kind()
-	for i, name := range names {
-		if i > 0 {
-			out = append(out, ',')
-		}
-		out, err = jsontext.AppendQuote(out, name)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ':')
-		out = append(out, members[name]...)
+	endKind := byte(end.Kind())
+
+	last := make(map[string]int, len(members))
+	for i, m := range members {
+		last[m.name] = i
 	}
-	return append(out, byte(endKind)), nil
+	if len(last) < len(members) {
+		n := base
+		for i, m := range members {
+			if last[m.name] != i {
+				continue
+			}
+			if n > base {
+				dst[n] = ','
+				n++
+			}
+			n += copy(dst[n:], dst[m.start:m.end])
+		}
+		dst = dst[:n]
+	}
+	return append(dst, endKind), nil
 }

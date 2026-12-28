@@ -174,7 +174,7 @@ float, `1152921504606847000` for 2^60, is a different integer.
 
 A Python dict such as `{1: "a", "1": "b"}` is written with a duplicate name. Allowing duplicates in the caller's
 `Unmarshal` is not enough, since v2 merges the values of a repeated name when they are objects. `normalizeFloats`
-therefore drops all but the last with `dropDuplicateNames`, on a second pass that only such a result pays for.
+therefore drops all but the last with `appendUniqueNames`, on a second pass that only such a result pays for.
 
 The frame is decoded with `AllowInvalidUTF8` and `AllowDuplicateNames`, but its result is walked with invalid UTF-8
 refused, so a lone surrogate, which Python's `json.dumps` writes as an escape, fails the call.
