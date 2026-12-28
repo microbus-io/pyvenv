@@ -63,7 +63,9 @@ import (
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -208,9 +210,12 @@ const (
 
 type callResult struct {
 	ok      bool
-	result  json.RawMessage
+	result  jsontext.Value
 	errMsg  string
 	errType string
+
+	// resultErr is set when the worker's result is not valid JSON, such as one with invalid UTF-8.
+	resultErr error
 
 	// sentinelErr, if non-nil, is the exact error to return to the Await/Result caller. Set
 	// when the Venv tears down callers' entries on Close or Died so the caller can errors.Is
@@ -496,31 +501,23 @@ func (v *Venv) waitLoop(cmd *exec.Cmd) {
 }
 
 // dispatch routes a single received frame to the appropriate handler.
-func (v *Venv) dispatch(frame map[string]any) {
-	t, _ := frame["type"].(string)
-	switch t {
+func (v *Venv) dispatch(frame *inboundFrame) {
+	switch frame.Type {
 	case frameReady:
 		v.workerReadyOnce.Do(func() {
 			close(v.workerReady())
 		})
 	case frameOpDone:
-		opID, _ := frame["opID"].(string)
-		ok, _ := frame["ok"].(bool)
-		errMsg, _ := frame["errorMessage"].(string)
-		errType, _ := frame["errorType"].(string)
-		v.completeOp(opID, opResult{ok: ok, errMsg: errMsg, errType: errType})
+		v.completeOp(frame.OpID, opResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType})
 	case frameCallDone:
-		callID, _ := frame["callID"].(string)
-		ok, _ := frame["ok"].(bool)
-		errMsg, _ := frame["errorMessage"].(string)
-		errType, _ := frame["errorType"].(string)
-		raw, _ := json.Marshal(normalizeFloats(frame["result"]))
-		v.completeCall(callID, callResult{ok: ok, result: raw, errMsg: errMsg, errType: errType})
+		res := callResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType}
+		if frame.OK {
+			res.result, res.resultErr = normalizeFloats(frame.Result)
+		}
+		v.completeCall(frame.CallID, res)
 	case frameError:
-		errMsg, _ := frame["errorMessage"].(string)
-		errType, _ := frame["errorType"].(string)
 		v.logError(context.Background(), "worker reported error",
-			"errorType", errType, "errorMessage", errMsg)
+			"errorType", frame.ErrorType, "errorMessage", frame.ErrorMessage)
 	}
 }
 
@@ -788,7 +785,10 @@ func (v *Venv) consume(callID string, entry *callEntry, result any) error {
 	if result == nil {
 		return nil
 	}
-	return json.Unmarshal(res.result, result)
+	if res.resultErr != nil {
+		return fmt.Errorf("python call %s returned an invalid result: %w", entry.funcName, res.resultErr)
+	}
+	return json.Unmarshal(res.result, result, jsonv1.FormatDurationAsNano(true))
 }
 
 // completeCall is invoked by the dispatch goroutine when a call_done frame arrives. It stores
@@ -984,4 +984,3 @@ func randID() string {
 	_, _ = rand.Read(buf[:])
 	return hex.EncodeToString(buf[:])
 }
-

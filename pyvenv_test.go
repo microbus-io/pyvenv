@@ -1161,3 +1161,134 @@ func TestStart_SystemExit(t *testing.T) {
 		t.Errorf("Start = %v, want SystemExit: 3", err)
 	}
 }
+
+// TestCall_InvalidResultFailsCall asserts a result with a lone surrogate, which Python's json.dumps
+// escapes and JSON refuses, fails the call rather than leaving the caller waiting, and that a caller
+// who passes no result is not failed by it.
+func TestCall_InvalidResultFailsCall(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def lone(args):
+    return {"s": "\ud800"}
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var out struct {
+		S string `json:"s"`
+	}
+	callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = v.CallAndAwait(callCtx, "lone", nil, &out)
+	callCancel()
+	if err == nil || !strings.Contains(err.Error(), "invalid result") {
+		t.Errorf("CallAndAwait = %v, want an invalid result", err)
+	}
+	if err := v.CallAndAwait(ctx, "lone", nil, nil); err != nil {
+		t.Errorf("CallAndAwait without a result = %v, want nil", err)
+	}
+}
+
+// TestCall_JSONEncoding asserts what the encoding of the arguments and the result gives Python and Go:
+// a time.Duration is an integer of nanoseconds both ways, a nil list or map is an empty one, and the
+// names of the result match the json tags exactly.
+func TestCall_JSONEncoding(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def describe(args):
+    return {
+        "timeout": args["timeout"],
+        "doubled": args["timeout"] * 2,
+        "list": type(args["list"]).__name__ + str(len(args["list"])),
+        "map": type(args["map"]).__name__ + str(len(args["map"])),
+        "Name": "wrong case",
+    }
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	type in struct {
+		Timeout time.Duration     `json:"timeout"`
+		List    []string          `json:"list"`
+		Map     map[string]string `json:"map"`
+	}
+	var out struct {
+		Timeout time.Duration `json:"timeout"`
+		Doubled time.Duration `json:"doubled"`
+		List    string        `json:"list"`
+		Map     string        `json:"map"`
+		Name    string        `json:"name"`
+	}
+	err = v.CallAndAwait(ctx, "describe", in{Timeout: 90 * time.Second}, &out)
+	if err != nil {
+		t.Fatalf("CallAndAwait: %v", err)
+	}
+	if out.Timeout != 90*time.Second || out.Doubled != 180*time.Second {
+		t.Errorf("Timeout = %v, Doubled = %v, want 1m30s and 3m0s", out.Timeout, out.Doubled)
+	}
+	if out.List != "list0" || out.Map != "dict0" {
+		t.Errorf("List = %s, Map = %s, want list0 and dict0", out.List, out.Map)
+	}
+	if out.Name != "" {
+		t.Errorf("Name = %q, want it unmatched by the name Name", out.Name)
+	}
+}
+
+// TestCall_DuplicateNames asserts that when two keys of a dict have the same JSON name, the last one
+// wins and is not merged with the first.
+func TestCall_DuplicateNames(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def dup(args):
+    return {1: {"a": 1}, "1": {"b": 2}}
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var out map[string]map[string]int
+	if err := v.CallAndAwait(ctx, "dup", nil, &out); err != nil {
+		t.Fatalf("CallAndAwait: %v", err)
+	}
+	want := map[string]map[string]int{"1": {"b": 2}}
+	if !reflect.DeepEqual(out, want) {
+		t.Errorf("result = %v, want %v", out, want)
+	}
+}

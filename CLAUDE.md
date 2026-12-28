@@ -154,6 +154,24 @@ convention on every consumer.
 
 The cost: callers do ~5 lines of file-reading boilerplate. Acceptable.
 
+### The result stays as Python wrote it
+
+`readFrames` decodes a frame into `inboundFrame`, whose `result` is a `jsontext.Value`, and the caller's
+`Unmarshal` reads it into its own type. Nothing in between decodes it into `any`, so an integer beyond 2^53 reaches an
+`int64` exactly. Do not decode the result into `map[string]any`, which would round it.
+
+`normalizeFloats` walks the result's tokens and rewrites a number with a fraction or an exponent as Go writes a
+`float64`, since `Unmarshal` refuses `3.0` for an integer and Python writes `6 / 2` as `3.0`. Integer literals pass
+verbatim.
+
+A Python dict such as `{1: "a", "1": "b"}` is written with a duplicate name. Allowing duplicates in the caller's
+`Unmarshal` is not enough, since v2 merges the values of a repeated name when they are objects. `normalizeFloats`
+therefore drops all but the last with `dropDuplicateNames`, on a second pass that only such a result pays for.
+
+The frame is decoded with `AllowInvalidUTF8` and `AllowDuplicateNames`, but its result is walked with invalid UTF-8
+refused. A frame that fails to decode is skipped, and its caller would wait until its ctx ends. A result with a lone
+surrogate, which Python's `json.dumps` writes as an escape, fails the call instead.
+
 ### Errors from Python: type + message + traceback
 
 Each `call_done` frame with `ok: false` carries `errorType` (the Python exception class

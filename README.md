@@ -23,7 +23,7 @@ without reimplementing subprocess management.
 go get github.com/microbus-io/pyvenv
 ```
 
-Requires `python3` (and the standard library `venv` module) on the host's
+Requires Go 1.27.3, and `python3` (and the standard library `venv` module) on the host's
 PATH at runtime, or an explicit `PythonInterpreter` config value.
 
 ## Usage
@@ -160,6 +160,22 @@ Frames are exchanged over `worker.py`'s stdin/stdout. Output that Python code wr
 
 JSON has no representation for `NaN` or `Infinity`, so a Python function that returns one fails the call with a
 `ValueError`. Convert such values to `None` to receive them as JSON `null`.
+
+The arguments and the result are encoded with `encoding/json/v2`:
+
+- The names in a result match the `json` tags of the Go type exactly, case included.
+- A nil slice or map in the arguments reaches Python as an empty list or dict, not `None`.
+- Use `omitzero`, not `omitempty`, to leave a zero argument out, so that `args.get("n", default)` sees the default in
+  Python. `omitempty` leaves out only a value that encodes as `null`, `""`, `[]` or `{}`, so a `0` or `false` is still
+  sent.
+- A byte array, such as `[4]byte`, reaches Python as a base64 string, as a `[]byte` does.
+- A string in the arguments that is not valid UTF-8 fails `Call` with an error.
+- A `time.Duration` is an integer of nanoseconds, both ways.
+- Integers are exact at any size that the Go type holds. A whole float, such as `6 / 2`, which Python writes as `3.0`,
+  can be read into a Go integer.
+- When two keys of a dict have the same JSON name, such as `1` and `"1"`, the last one wins.
+- A result that is not valid JSON, such as one with a string that holds a lone surrogate, fails the call with an error.
+  A caller that passes a nil result is not failed by it.
 
 ## Result cache
 
