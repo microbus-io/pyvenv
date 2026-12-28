@@ -817,7 +817,7 @@ func (v *Venv) Await(ctx context.Context, callID string, result any) error {
 	entry, ok := v.calls[callID]
 	v.pendingMu.Unlock()
 	if !ok {
-		return ErrUnknown
+		return v.unknownErr()
 	}
 
 	select {
@@ -846,7 +846,7 @@ func (v *Venv) Result(ctx context.Context, callID string, result any) (ready boo
 	entry, ok := v.calls[callID]
 	v.pendingMu.Unlock()
 	if !ok {
-		return false, ErrUnknown
+		return false, v.unknownErr()
 	}
 
 	select {
@@ -878,7 +878,7 @@ func (v *Venv) Poll(ctx context.Context, callID string, result any) (done bool, 
 	entry, ok := v.calls[callID]
 	v.pendingMu.Unlock()
 	if !ok {
-		return false, ErrUnknown
+		return false, v.unknownErr()
 	}
 
 	// A completed call is delivered even when ctx has no time left
@@ -930,6 +930,14 @@ func (v *Venv) CallAndAwait(ctx context.Context, funcName string, args, result a
 	return err
 }
 
+// unknownErr is the error for a callID that has no entry: [ErrClosed] after Close, which drops them all.
+func (v *Venv) unknownErr() error {
+	if v.closed.Load() {
+		return ErrClosed
+	}
+	return ErrUnknown
+}
+
 // consume atomically removes the entry from the calls map and translates its result into an
 // Await/Result return value. The atomic check-then-delete ensures that two concurrent Awaits
 // on the same callID deliver to exactly one caller; the other sees the entry gone and
@@ -941,7 +949,7 @@ func (v *Venv) consume(callID string, entry *callEntry, result any) error {
 	_, stillThere := v.calls[callID]
 	if !stillThere {
 		v.pendingMu.Unlock()
-		return ErrUnknown
+		return v.unknownErr()
 	}
 	delete(v.calls, callID)
 	v.pendingMu.Unlock()
@@ -1048,7 +1056,8 @@ func (v *Venv) TailStdErr() []byte {
 
 // Close kills the subprocess, closes the ring writers, and marks the Venv terminal. It removes
 // the temp directory that New created, but not a [Config.BaseDir] that the caller set. A Start in
-// progress is interrupted and returns [ErrClosed]. In-flight Await returns [ErrClosed]. Idempotent.
+// progress is interrupted and returns [ErrClosed]. In-flight Await returns [ErrClosed].
+// Results that were not claimed are dropped. Idempotent.
 func (v *Venv) Close(ctx context.Context) error {
 	if !v.closed.CompareAndSwap(false, true) {
 		return nil
@@ -1095,11 +1104,8 @@ func (v *Venv) Close(ctx context.Context) error {
 		_ = stderrRW.Close()
 	}
 
-	// Tear down any pending callers: closing each entry's done with sentinelErr=ErrClosed
-	// wakes parked Awaits, which then read the sentinel via consume() and return ErrClosed.
-	// Entries are left in the map so the atomic check-then-delete in consume() finds them
-	// and routes through sentinelErr; the Venv itself is about to be unreferenced, so GC
-	// reclaims any orphan entries shortly after.
+	// Wake parked Awaits, and let go of every entry, since a caller may hold on to a closed Venv. An Await
+	// that wakes, or that comes later, finds no entry and returns ErrClosed.
 	v.pendingMu.Lock()
 	for _, entry := range v.calls {
 		select {
@@ -1111,6 +1117,7 @@ func (v *Venv) Close(ctx context.Context) error {
 			close(entry.done)
 		}
 	}
+	v.calls = map[string]*callEntry{}
 	v.pendingMu.Unlock()
 
 	// A worker that is still exiting could write to BaseDir while it is removed

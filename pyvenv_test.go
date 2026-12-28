@@ -2070,3 +2070,28 @@ func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
 func TestSources_MainThread(t *testing.T) {
 	startVenv(t, Config{Sources: []string{"import threading\nassert threading.current_thread() is threading.main_thread()\n"}})
 }
+
+// TestClose_DropsResults asserts Close lets go of the results that were not claimed, and that claiming one
+// afterward returns ErrClosed.
+func TestClose_DropsResults(t *testing.T) {
+	v, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	v.calls["a"] = &callEntry{funcName: "f", done: make(chan struct{})}
+	v.dispatch(&inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+	_ = v.Close(context.Background())
+	if len(v.calls) != 0 {
+		t.Errorf("%d calls left after Close, want none", len(v.calls))
+	}
+	ctx := context.Background()
+	if err := v.Await(ctx, "a", nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("Await = %v, want ErrClosed", err)
+	}
+	if _, err := v.Result(ctx, "a", nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("Result = %v, want ErrClosed", err)
+	}
+	if _, err := v.Poll(ctx, "a", nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("Poll = %v, want ErrClosed", err)
+	}
+}
