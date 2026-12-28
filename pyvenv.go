@@ -442,7 +442,8 @@ func (v *Venv) ensureVenv(ctx context.Context) error {
 		return nil
 	}
 	v.logStart(ctx, "creating venv", "dir", v.venvDir())
-	if err := v.run(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", v.venvDir()); err != nil {
+	// -I keeps python from importing modules from the current directory
+	if err := v.run(ctx, v.cfg.PythonInterpreter, "-I", "-m", "venv", "--clear", v.venvDir()); err != nil {
 		return err
 	}
 	v.venvCreated = true
@@ -460,7 +461,6 @@ func (v *Venv) installRequirements(ctx context.Context) error {
 	if err := os.WriteFile(path, []byte(strings.Join(v.cfg.Requirements, "\n")), 0o600); err != nil {
 		return err
 	}
-	// -I keeps python from importing modules from the current directory
 	if err := v.run(ctx, pythonPath(v.venvDir()), "-I", "-m", "pip", "install", "-r", path); err != nil {
 		return err
 	}

@@ -38,7 +38,7 @@ import (
 // on minimal images (e.g. debian-slim without python3-venv).
 func requirePython3(t *testing.T) {
 	t.Helper()
-	if err := exec.Command("python3", "-m", "venv", "--help").Run(); err != nil {
+	if err := exec.Command("python3", "-I", "-m", "venv", "--help").Run(); err != nil {
 		t.Skip("python3 venv not available:", err)
 	}
 }
@@ -2063,10 +2063,12 @@ def stop(signum):
 // install, and that it installs them again if the venv is gone.
 func TestStart_Requirements(t *testing.T) {
 	wheel := probeWheel(t)
-	// Nor may pip import what happens to be in the current directory
+	// Neither venv nor pip may import what happens to be in the current directory
 	t.Chdir(t.TempDir())
-	if err := os.WriteFile("pip.py", []byte("raise SystemExit(1)\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"venv.py", "pip.py"} {
+		if err := os.WriteFile(name, []byte("raise SystemExit(1)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	v := startVenv(t, Config{
 		Requirements: []string{"# As in a requirements.txt", wheel + "  # a comment"},
