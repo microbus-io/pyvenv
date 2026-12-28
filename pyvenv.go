@@ -130,9 +130,10 @@ type Config struct {
 	PythonInterpreter string
 
 	// Sources is the list of Python source files to load into the worker, in order.
-	// The module concatenates them and sends one `define` frame; the caller decides
-	// ordering (typical convention: helpers first, then a main service.py last so it
-	// can reference earlier names).
+	// Each is compiled as a file of its own, named <Sources[i]> in tracebacks, but all run in
+	// one namespace, that of a module named pyvenv_sources. The caller decides ordering
+	// (typical convention: helpers first, then a main service.py last so it can reference
+	// earlier names).
 	Sources []string
 
 	// Requirements is the list of pip packages to install at Start time. Empty list
@@ -502,8 +503,8 @@ func (v *Venv) doStart(ctx context.Context) error {
 	}
 
 	// Load embedded sources via one Define frame.
-	if joined := strings.Join(v.cfg.Sources, "\n"); joined != "" {
-		if err := v.define(ctx, joined, out, exit); err != nil {
+	if len(v.cfg.Sources) > 0 {
+		if err := v.define(ctx, v.cfg.Sources, out, exit); err != nil {
 			abandon()
 			return fmt.Errorf("define sources: %w", err)
 		}
@@ -664,9 +665,9 @@ func (v *Venv) waitReady(ctx context.Context, exit *workerExit) error {
 	}
 }
 
-// define sends one define frame carrying the concatenated Python source and waits for the
+// define sends one define frame carrying the Python sources and waits for the
 // matching op_done frame. It returns early if the worker exits.
-func (v *Venv) define(ctx context.Context, code string, out *frameQueue, exit *workerExit) error {
+func (v *Venv) define(ctx context.Context, sources []string, out *frameQueue, exit *workerExit) error {
 	opID := randID()
 	ch := make(chan opResult, 1)
 
@@ -676,9 +677,9 @@ func (v *Venv) define(ctx context.Context, code string, out *frameQueue, exit *w
 	v.pendingMu.Unlock()
 
 	frame, err := encodeFrame(map[string]any{
-		"type": frameDefine,
-		"opID": opID,
-		"code": code,
+		"type":    frameDefine,
+		"opID":    opID,
+		"sources": sources,
 	})
 	if err == nil {
 		err = out.push(frame)

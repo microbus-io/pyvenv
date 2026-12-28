@@ -152,7 +152,12 @@ it kills the worker on the way out.
 
 The earlier `coreservices/venvpy` discovered Python sources by walking a directory and
 applying a "service.py last, others alphabetical" convention. This module takes a flat
-`[]string` of source bodies and concatenates them in slice order.
+`[]string` of source bodies and runs them in slice order, in one namespace.
+
+They are not joined into one body: each is compiled on its own, since `from __future__` must come
+first in a file, and a traceback should tell which source a line is from. Their namespace is a real
+module, `pyvenv_sources`, registered in `sys.modules`, because pickle looks classes up by module
+name. It isn't named `__main__` so that `if __name__ == "__main__":` blocks don't run.
 
 The convention belongs in the consumer, not the module. A microservice template can walk an
 embed.FS and order however it wants — typically helpers first, then a main file last — but

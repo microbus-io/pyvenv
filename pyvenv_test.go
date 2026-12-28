@@ -760,9 +760,9 @@ func TestTail_PreStart_NilSafe(t *testing.T) {
 	}
 }
 
-// TestSources_Concatenation_Order asserts the caller controls ordering by passing helpers
+// TestSources_Order asserts the caller controls ordering by passing helpers
 // before service.py-equivalent definitions.
-func TestSources_Concatenation_Order(t *testing.T) {
+func TestSources_Order(t *testing.T) {
 	// No parallel - spawns a real Python venv.
 	if !hasPython3(t) {
 		return
@@ -1841,5 +1841,37 @@ func TestCallAndAwait_TimeoutForgetsCall(t *testing.T) {
 	defer v.pendingMu.Unlock()
 	if len(v.calls) != 0 {
 		t.Errorf("%d calls left behind, want none", len(v.calls))
+	}
+}
+
+// TestSources_Separate asserts each source is compiled as a file of its own, in one importable module.
+func TestSources_Separate(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{
+		"from __future__ import annotations\nimport pickle\nclass Point:\n    x: Undefined = 7\n",
+		`"""A docstring may come first."""
+from __future__ import annotations
+def roundtrip(args):
+    return [pickle.loads(pickle.dumps(Point())).x, __name__]
+def boom(args):
+    raise ValueError("expected")  # the raising line
+`,
+	}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out []any
+	if err := v.CallAndAwait(ctx, "roundtrip", nil, &out); err != nil {
+		t.Fatalf("roundtrip: %v", err)
+	}
+	if want := []any{7.0, "pyvenv_sources"}; !reflect.DeepEqual(out, want) {
+		t.Errorf("roundtrip = %v, want %v", out, want)
+	}
+	if err := v.CallAndAwait(ctx, "boom", nil, nil); err == nil {
+		t.Error("boom succeeded, want an error")
+	}
+	tail := string(v.TailStdErr())
+	for _, want := range []string{`"<Sources[1]>", line 6`, "# the raising line"} {
+		if !strings.Contains(tail, want) {
+			t.Errorf("TailStdErr = %q, want it to contain %q", tail, want)
+		}
 	}
 }

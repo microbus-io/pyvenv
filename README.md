@@ -103,6 +103,12 @@ def embed(args):
     return {"vector": vec}
 ```
 
+`Sources` run in order in one namespace, so a later source can use the names of an earlier one without importing it.
+Each is compiled on its own: it can have its own `from __future__` imports, and a traceback names it by its index, such
+as `<Sources[1]>`. The namespace is that of a module named `pyvenv_sources`, so `if __name__ == "__main__":` blocks
+don't run, and classes that the sources define can be pickled. Only the worker has that module: another process, such as
+one that `multiprocessing` spawns, can't unpickle them.
+
 ## Lifecycle
 
 | Phase | What happens |
@@ -149,7 +155,7 @@ big-endian unsigned length prefixes each JSON body.
 Go → Python:
 
 ```json
-{"type": "define", "opID": "<id>", "code": "<python source>"}
+{"type": "define", "opID": "<id>", "sources": ["<python source>", ...]}
 {"type": "call",   "callID": "<id>", "func": "<name>", "args": <any JSON>}
 {"type": "ping"}
 ```

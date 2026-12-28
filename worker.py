@@ -18,19 +18,25 @@
 
 import argparse
 import json
+import linecache
 import os
 import signal
 import struct
 import sys
 import threading
 import traceback
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 # A Ctrl-C in the terminal reaches every process of the Go program's group. Whether to stop on it is up to
 # the Go program, which may want to finish its calls first; the worker exits when its stdin closes.
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-GLOBALS = {}
+# The sources run in a module of their own, one that can be imported, so that pickle finds the classes and
+# functions that they define.
+_module = types.ModuleType("pyvenv_sources")
+sys.modules[_module.__name__] = _module
+GLOBALS = _module.__dict__
 _stdout_lock = threading.Lock()
 # Frames go to a private duplicate of stdout. File descriptor 1 is then pointed at the pipe the Go
 # side passes as file descriptor 3, so that prints, native code and subprocesses reach the stdout
@@ -82,10 +88,14 @@ def _err_payload(e):
     }
 
 
-def handle_define(op_id, code):
+def handle_define(op_id, sources):
     try:
-        compiled = compile(code, "<define>", "exec")
-        exec(compiled, GLOBALS)
+        for i, code in enumerate(sources):
+            # Compiled one by one, so that each can have its own `from __future__` imports and tracebacks
+            # tell them apart. The cache entry gives tracebacks the text of the lines.
+            filename = "<Sources[%d]>" % i
+            linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
+            exec(compile(code, filename, "exec", dont_inherit=True), GLOBALS)
         write_frame({"type": "op_done", "opID": op_id, "ok": True})
     except BaseException as e:  # including SystemExit, which would end the worker
         frame = {"type": "op_done", "opID": op_id, "ok": False}
@@ -136,7 +146,7 @@ def main():
                 break
             t = frame.get("type")
             if t == "define":
-                handle_define(frame.get("opID"), frame.get("code", ""))
+                handle_define(frame.get("opID"), frame.get("sources") or [])
             elif t == "call":
                 handle_call(executor, frame.get("callID"), frame.get("func"), frame.get("args"))
             elif t == "ping":
