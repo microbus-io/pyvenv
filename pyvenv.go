@@ -95,6 +95,9 @@ var (
 	// either because it was never issued, the result was already consumed by a prior Await,
 	// or the result aged out of the cache.
 	ErrUnknown = errors.New("pyvenv: unknown callID")
+	// ErrInUse is returned by Start when another Venv, of this process or another, has started in the
+	// same [Config.BaseDir] and is not closed yet. Start can be tried again.
+	ErrInUse = errors.New("pyvenv: BaseDir is in use by another Venv")
 )
 
 // State identifies an async lifecycle transition observed by a [LivenessCallback].
@@ -160,7 +163,8 @@ type Config struct {
 
 	// BaseDir is the on-disk directory holding the venv tree (`<dir>/venv/`) and the
 	// worker output buffers (`<dir>/meta/`). A directory set here is kept by Close, so that a
-	// later Venv can reuse the venv in it. Default: a temp directory that New creates and
+	// later Venv can reuse the venv in it, but only one Venv at a time can: Start returns
+	// [ErrInUse] until the other one is closed. Default: a temp directory that New creates and
 	// Close removes.
 	BaseDir string
 
@@ -196,6 +200,7 @@ type Venv struct {
 	worker   *worker // the current one, which may have exited; nil before Start and after Close
 	stdoutRW *ringWriter
 	stderrRW *ringWriter
+	lock     *os.File // held on BaseDir from Start to Close
 
 	// Call tracking. Each Call inserts an entry; completeCall stores the terminal result
 	// and closes the entry's done channel; Await/Result observe done and atomically consume.
@@ -354,7 +359,7 @@ func (v *Venv) start(ctx context.Context) error {
 // doStart gets the venv ready, spawns a worker and has it load the sources. On success the Venv is in
 // stateReady and the LivenessCallback has been told.
 func (v *Venv) doStart(ctx context.Context) error {
-	if err := v.openRings(); err != nil {
+	if err := v.openMeta(); err != nil {
 		return err
 	}
 	if err := v.ensureVenv(ctx); err != nil {
@@ -398,24 +403,37 @@ func (v *Venv) metaPath(name string) string {
 	return filepath.Join(v.cfg.BaseDir, "meta", name)
 }
 
-// openRings creates the ring writers, along with the directories they are in, unless a prior Start did and
-// nothing has deleted them since, as a cleaner of temp files may.
-func (v *Venv) openRings() error {
+// openMeta creates the meta directory, locks it and opens the rings in it, unless a prior Start did and nothing
+// has deleted them since, as a cleaner of temp files may.
+func (v *Venv) openMeta() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	lockPath := v.metaPath(".lock")
 	if v.stdoutRW != nil {
-		if v.stdoutRW.intact() && v.stderrRW.intact() {
+		if _, err := os.Stat(lockPath); err == nil && v.stdoutRW.intact() && v.stderrRW.intact() {
 			return nil
 		}
 		_ = v.stdoutRW.Close()
 		_ = v.stderrRW.Close()
 		v.stdoutRW, v.stderrRW = nil, nil
 	}
+	_ = v.lock.Close() // harmless if nil
+	v.lock = nil
+
 	if v.ownsBaseDir {
 		// As private as MkdirTemp made it
 		if err := os.MkdirAll(v.cfg.BaseDir, 0o700); err != nil {
 			return err
 		}
+	}
+	if err := os.MkdirAll(v.metaPath(""), 0o755); err != nil {
+		return err
+	}
+	// Locked before anything else is touched, since it may belong to another Venv
+	var err error
+	v.lock, err = lockFile(lockPath)
+	if err != nil {
+		return fmt.Errorf("lock BaseDir %s: %w", v.cfg.BaseDir, err)
 	}
 	stdoutRW, err := newRingWriter(v.metaPath(""), "stdout", v.cfg.OutputBufferKB*1024)
 	if err != nil {
@@ -835,6 +853,8 @@ func (v *Venv) Close(ctx context.Context) error {
 	v.state = stateClosed
 	w, stdoutRW, stderrRW := v.worker, v.stdoutRW, v.stderrRW
 	v.worker, v.stdoutRW, v.stderrRW = nil, nil, nil
+	lock := v.lock
+	v.lock = nil
 	v.mu.Unlock()
 
 	if w != nil {
@@ -865,6 +885,7 @@ func (v *Venv) Close(ctx context.Context) error {
 	if v.ownsBaseDir {
 		_ = os.RemoveAll(v.cfg.BaseDir)
 	}
+	_ = lock.Close() // harmless if nil
 	return nil
 }
 

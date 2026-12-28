@@ -295,6 +295,11 @@ delivered even when ctx has no time left.
   `BaseDir` explicitly. `Close` removes only the default temp dir, never a `BaseDir` that the
   caller set.
 
+- **`BaseDir/meta/.lock` is locked from `Start` to `Close`** with `flock`, which the kernel releases
+  if the process dies. Two Venvs in one directory would create the venv over each other, run pip
+  concurrently and truncate each other's output. On a file system without locks, such as some NFS
+  mounts, there is no such protection and Start doesn't complain.
+
 - **`venv` binary existence check skips bootstrap.** Start checks `BaseDir/venv/bin/python`
   and skips `python3 -m venv` if it exists. That binary appears before pip does, so its presence
   doesn't prove that the venv is complete: `BaseDir/meta/.creating` exists while the venv is being

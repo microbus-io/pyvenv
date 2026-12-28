@@ -2060,3 +2060,33 @@ func TestStart_VanishedBaseDir(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestStart_BaseDirInUse asserts only one Venv at a time can use a BaseDir, that a second one doesn't disturb the
+// first, and that it can start once the first is closed.
+func TestStart_BaseDirInUse(t *testing.T) {
+	cfg := Config{BaseDir: t.TempDir(), Sources: []string{"def hello(args): print('hello')\n"}}
+	first := startVenv(t, cfg)
+	ctx := testCtx(t, 30*time.Second)
+	if err := first.CallAndAwait(ctx, "hello", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	second := newVenv(t, cfg)
+	for range 2 {
+		if err := second.Start(ctx); !errors.Is(err, ErrInUse) {
+			t.Fatalf("Start of the second = %v, want ErrInUse", err)
+		}
+	}
+	for !strings.Contains(string(first.TailStdOut()), "hello") {
+		if ctx.Err() != nil {
+			t.Fatal("the first lost its output")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := first.CallAndAwait(ctx, "hello", nil, nil); err != nil {
+		t.Errorf("call to the first: %v", err)
+	}
+	_ = first.Close(ctx)
+	if err := second.Start(ctx); err != nil {
+		t.Errorf("Start of the second after the first closed: %v", err)
+	}
+}

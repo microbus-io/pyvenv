@@ -226,6 +226,11 @@ is one `Venv` per worker, not multiple workers within one `Venv`. Run
 several `Venv` instances in your Go program if you need process-level
 parallelism.
 
+Each `Venv` needs a `BaseDir` of its own, which it has by default. If you set
+`Config.BaseDir`, only one live `Venv` can use it at a time, across processes
+too: `Start` returns `ErrInUse` until the other one is closed or its process
+ends.
+
 ## Output buffers
 
 Each `Venv` has rolling stdout and stderr buffers on disk under
