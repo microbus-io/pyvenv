@@ -2160,3 +2160,29 @@ if pid == 0:
 assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 1
 `}})
 }
+
+// TestConfig_RelativeBaseDir asserts a relative BaseDir stays what it was when New was called, even if the program
+// changes its working directory.
+func TestConfig_RelativeBaseDir(t *testing.T) {
+	t.Chdir(t.TempDir())
+	v := startVenv(t, Config{BaseDir: "pool", Sources: []string{"import os\ndef hello(args): print('hello')\ndef die(args): os._exit(1)\n"}})
+	pool, err := filepath.Abs("pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	ctx := testCtx(t, 30*time.Second)
+	if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+		t.Fatalf("die = %v, want ErrDied", err)
+	}
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if entries, err := os.ReadDir(pool); err != nil || len(entries) != 1 {
+		t.Errorf("BaseDir after a restart = %v, %v, want the one directory", entries, err)
+	}
+	_ = v.Close(context.Background())
+	if entries, err := os.ReadDir(pool); err != nil || len(entries) != 0 {
+		t.Errorf("BaseDir after Close = %v, %v, want it empty", entries, err)
+	}
+}

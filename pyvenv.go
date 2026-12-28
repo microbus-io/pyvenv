@@ -276,6 +276,15 @@ func New(cfg Config) (*Venv, error) {
 	if cfg.ResultCacheTTL == 0 {
 		cfg.ResultCacheTTL = 15 * time.Minute
 	}
+	if cfg.BaseDir == "" {
+		cfg.BaseDir = os.TempDir()
+	}
+	// Absolute, so that it stays the same if the program changes its working directory
+	baseDir, err := filepath.Abs(cfg.BaseDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve BaseDir: %w", err)
+	}
+	cfg.BaseDir = baseDir
 	closing, cancelClosing := context.WithCancel(context.Background())
 	return &Venv{
 		cfg:       cfg,
@@ -406,10 +415,8 @@ func (v *Venv) ensureDir() error {
 	}
 	v.dir, v.venvCreated, v.installed = "", false, false
 
-	if v.cfg.BaseDir != "" {
-		if err := os.MkdirAll(v.cfg.BaseDir, 0o755); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(v.cfg.BaseDir, 0o755); err != nil {
+		return err
 	}
 	dir, err := os.MkdirTemp(v.cfg.BaseDir, "pyvenv-")
 	if err != nil {
