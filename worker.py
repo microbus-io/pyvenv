@@ -76,15 +76,23 @@ def read_frame():
     return json.loads(body)
 
 
-def _err_payload(e):
+def _attempt(describe, fallback):
     try:
-        message = str(e)
-    except BaseException:  # raising here would leave the caller without a response
-        message = "<exception str() failed>"
+        return describe()
+    except BaseException:
+        return fallback
+
+
+def _err_payload(e):
+    # Each of these can run code of the exception's class. If that raises, the caller must still get a
+    # response, and the thread that sends it must survive.
     return {
-        "errorType": type(e).__name__,
-        "errorMessage": message,
-        "traceback": traceback.format_exc(),
+        "errorType": _attempt(lambda: type(e).__name__, "Exception"),
+        "errorMessage": _attempt(lambda: str(e), "<exception str() failed>"),
+        "traceback": _attempt(
+            lambda: "".join(traceback.format_exception(type(e), e, e.__traceback__)),
+            "<traceback unavailable>\n",
+        ),
     }
 
 

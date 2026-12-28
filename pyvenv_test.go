@@ -1988,3 +1988,26 @@ func TestStart_RequirementsNotLogged(t *testing.T) {
 		t.Errorf("log = %q, want it to mention pip install without the credentials", out)
 	}
 }
+
+// TestCall_UnformattableError asserts an exception that the traceback module can't format fails its call, and
+// leaves the worker able to serve the next.
+func TestCall_UnformattableError(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`class Nasty(Exception):
+    @property
+    def __cause__(self):
+        raise RuntimeError("no")
+def boom(args): raise Nasty("the message")
+def ok(args): return 7
+`}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := v.CallAndAwait(ctx, "boom", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "Nasty: the message") {
+		t.Errorf("boom = %v, want it to fail with Nasty", err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
+		t.Errorf("ok after boom: %v", err)
+	}
+}
