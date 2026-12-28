@@ -2148,3 +2148,15 @@ func TestStart_StartupOutput(t *testing.T) {
 		t.Errorf("TailStdOut = %q, want the startup banner", out)
 	}
 }
+
+// TestSources_ForkWithoutStderr asserts a forked child can't respond for its parent even if it can't report the
+// exception that it raised.
+func TestSources_ForkWithoutStderr(t *testing.T) {
+	startVenv(t, Config{Sources: []string{`import os
+pid = os.fork()
+if pid == 0:
+    os.close(2)
+    raise ValueError("child")
+assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 1
+`}})
+}

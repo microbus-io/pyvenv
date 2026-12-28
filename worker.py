@@ -153,11 +153,13 @@ def run_user_code(func, *args):
         if os.getpid() == _pid:
             raise
         status = 1
-        if isinstance(e, SystemExit):
-            status = e.code if isinstance(e.code, int) else int(e.code is not None)
-        else:
-            traceback.print_exc()
-        os._exit(status & 0xFF)
+        try:
+            if isinstance(e, SystemExit):
+                status = e.code if isinstance(e.code, int) else int(e.code is not None)
+            else:
+                traceback.print_exc()
+        finally:  # whatever else goes wrong
+            os._exit(status & 0xFF)
     if os.getpid() != _pid:
         os._exit(0)
     return result
