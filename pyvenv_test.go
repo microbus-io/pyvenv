@@ -1328,3 +1328,42 @@ func TestCall_DeepResultFailsCall(t *testing.T) {
 		t.Errorf("CallAndAwait = %v, want the call to fail", err)
 	}
 }
+
+// TestTailStdErr_Traceback asserts the traceback of a failed call is in the stderr buffer by the time the
+// call returns, and is not in the error.
+func TestTailStdErr_Traceback(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def inner():
+    raise ValueError("expected")
+
+def outer(args):
+    inner()
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	err = v.CallAndAwait(ctx, "outer", nil, nil)
+	if err == nil || strings.Contains(err.Error(), "Traceback") {
+		t.Errorf("CallAndAwait = %v, want an error without the traceback", err)
+	}
+	tail := string(v.TailStdErr())
+	for _, want := range []string{"Traceback (most recent call last)", "in inner", "ValueError: expected"} {
+		if !strings.Contains(tail, want) {
+			t.Errorf("TailStdErr = %q, want it to contain %q", tail, want)
+		}
+	}
+}

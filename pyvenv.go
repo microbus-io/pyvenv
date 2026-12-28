@@ -507,6 +507,15 @@ func (v *Venv) dispatch(frame *inboundFrame) {
 		v.logError(context.Background(), "worker sent a malformed frame",
 			"type", frame.Type, "callID", frame.CallID, "error", frame.decodeErr)
 	}
+	if frame.Traceback != "" {
+		// Written before the waiter is released, so that TailStdErr has it once Await or Start returns.
+		v.mu.Lock()
+		stderrRW := v.stderrRW
+		v.mu.Unlock()
+		if stderrRW != nil {
+			_, _ = stderrRW.Write([]byte(frame.Traceback))
+		}
+	}
 	switch frame.Type {
 	case frameReady:
 		v.workerReadyOnce.Do(func() {
@@ -876,7 +885,7 @@ func (v *Venv) TailStdOut() []byte {
 	return rw.Tail()
 }
 
-// TailStdErr returns the most recent stderr from the worker.
+// TailStdErr returns the most recent stderr from the worker, along with the tracebacks of failed calls.
 func (v *Venv) TailStdErr() []byte {
 	v.mu.Lock()
 	rw := v.stderrRW

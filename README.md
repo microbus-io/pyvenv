@@ -150,9 +150,9 @@ Python → Go:
 ```json
 {"type": "ready"}
 {"type": "op_done",   "opID":   "<id>", "ok": true}
-{"type": "op_done",   "opID":   "<id>", "ok": false, "errorType": "...", "errorMessage": "..."}
+{"type": "op_done",   "opID":   "<id>", "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
 {"type": "call_done", "callID": "<id>", "ok": true,  "result": <any JSON>}
-{"type": "call_done", "callID": "<id>", "ok": false, "errorType": "...", "errorMessage": "..."}
+{"type": "call_done", "callID": "<id>", "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
 {"type": "pong"}
 ```
 
@@ -215,6 +215,9 @@ Each `Venv` has rolling stdout and stderr buffers on disk under
 `BaseDir/meta/`. `TailStdOut()` and `TailStdErr()` return up to
 `2 * OutputBufferKB` bytes of recent output. Pull-based: callers only pay
 for output they actually fetch.
+
+The traceback of a Python exception that fails a `Call` or `Start` is written to
+the stderr buffer. The returned error has only the exception's type and message.
 
 Output from concurrent `Call`s interleaves in the buffer. That is expected
 — per-call tagging would require per-call buffers, which scales worse.

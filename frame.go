@@ -66,6 +66,7 @@ type inboundFrame struct {
 	OK           bool           `json:"ok"`
 	ErrorMessage string         `json:"errorMessage"`
 	ErrorType    string         `json:"errorType"`
+	Traceback    string         `json:"traceback"`
 	Result       jsontext.Value `json:"result"`
 
 	// decodeErr is set when the frame could not be decoded in full. The fields ahead of the failure are set.
