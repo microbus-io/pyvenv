@@ -194,6 +194,10 @@ A frame must never be dropped silently, since its caller would wait until its ct
 as a result nested beyond the 10,000 levels that `jsontext` allows, is logged and dispatched with `decodeErr` set, which
 fails the call. This relies on `worker.py` writing `result` last in the frame, after `callID` and `ok`.
 
+The same goes for the other direction. Python refuses some JSON that Go writes, such as an integer of more than 4,300
+digits, and `worker.py` then fails the call whose `callID` it finds at the start of the frame. This relies on the order
+of the fields of `callFrame`.
+
 ### Errors from Python: type + message + traceback
 
 Each `call_done` frame with `ok: false` carries `errorType` (the Python exception class

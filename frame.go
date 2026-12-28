@@ -41,8 +41,17 @@ const (
 	frameError    = "error"
 )
 
+// callFrame is the frame that Call sends. The type and callID go first, in this order, and the args last:
+// worker.py relies on it to tell which call to fail when it can't decode the args.
+type callFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"callID"`
+	Func   string `json:"func"`
+	Args   any    `json:"args"`
+}
+
 // encodeFrame encodes obj as one length-prefixed JSON frame.
-func encodeFrame(obj map[string]any) ([]byte, error) {
+func encodeFrame(obj any) ([]byte, error) {
 	body, err := json.Marshal(obj, jsonv1.FormatDurationAsNano(true))
 	if err != nil {
 		return nil, fmt.Errorf("marshal frame: %w", err)

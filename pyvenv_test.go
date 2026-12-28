@@ -23,6 +23,7 @@ import (
 	"errors"
 	"log"
 	"math"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2093,5 +2094,32 @@ func TestClose_DropsResults(t *testing.T) {
 	}
 	if _, err := v.Poll(ctx, "a", nil); !errors.Is(err, ErrClosed) {
 		t.Errorf("Poll = %v, want ErrClosed", err)
+	}
+}
+
+// TestCall_UndecodableArgs asserts args that Go encodes but Python refuses to decode fail only their own call.
+func TestCall_UndecodableArgs(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"def ok(args): return 7\n"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var nested any
+	for range 9000 {
+		nested = []any{nested}
+	}
+	for _, tc := range []struct {
+		name, errType string
+		args          any
+	}{
+		{"long integer", "ValueError", new(big.Int).Exp(big.NewInt(10), big.NewInt(4500), nil)},
+		{"deep nesting", "RecursionError", nested},
+	} {
+		// Whether Python refuses them depends on its version
+		err := v.CallAndAwait(ctx, "ok", tc.args, nil)
+		if err != nil && !strings.Contains(err.Error(), tc.errType) {
+			t.Errorf("%s: %v, want nil or a %s", tc.name, err, tc.errType)
+		}
+		if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
+			t.Fatalf("call after %s: %v", tc.name, err)
+		}
 	}
 }

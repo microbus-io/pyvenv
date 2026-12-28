@@ -21,6 +21,7 @@ import json
 import linecache
 import os
 import queue
+import re
 import signal
 import struct
 import sys
@@ -74,7 +75,23 @@ def read_frame():
         if not chunk:
             return None
         body += chunk
-    return json.loads(body)
+    return body
+
+
+# The start of a call frame, as the Go side writes it
+_CALL_PREFIX = re.compile(rb'\{"type":"call","callID":"([0-9a-f]+)"')
+
+
+def decode_frame(body):
+    try:
+        return json.loads(body)
+    except Exception as e:
+        # Python refuses some valid JSON, such as an integer of thousands of digits or very deep nesting. Only
+        # the call that sent it should fail.
+        match = _CALL_PREFIX.match(body)
+        if match is None:
+            raise
+        return {"type": "bad_call", "callID": match.group(1).decode("ascii"), "error": e}
 
 
 def read_loop(frames):
@@ -82,10 +99,10 @@ def read_loop(frames):
     # the main thread is loading sources. A normal exit would wait for the running calls, which may never end.
     try:
         while True:
-            frame = read_frame()
-            if frame is None:
+            body = read_frame()
+            if body is None:
                 os._exit(0)
-            frames.put(frame)
+            frames.put(decode_frame(body))
     except BaseException:
         traceback.print_exc()
         os._exit(1)
@@ -133,6 +150,12 @@ def _run_call(func_name, args):
     return func(args)
 
 
+def fail_call(call_id, e):
+    frame = {"type": "call_done", "callID": call_id, "ok": False}
+    frame.update(_err_payload(e))
+    write_frame(frame)
+
+
 def handle_call(executor, call_id, func_name, args):
     def _done(future):
         try:
@@ -145,9 +168,7 @@ def handle_call(executor, call_id, func_name, args):
                 "result": result,
             })
         except BaseException as e:  # including SystemExit, which would end this pool thread
-            frame = {"type": "call_done", "callID": call_id, "ok": False}
-            frame.update(_err_payload(e))
-            write_frame(frame)
+            fail_call(call_id, e)
 
     future = executor.submit(_run_call, func_name, args)
     future.add_done_callback(_done)
@@ -175,6 +196,8 @@ def main():
                 handle_define(frame.get("opID"), frame.get("sources") or [])
             elif t == "call":
                 handle_call(executor, frame.get("callID"), frame.get("func"), frame.get("args"))
+            elif t == "bad_call":  # from decode_frame, not from the wire
+                fail_call(frame["callID"], frame["error"])
             elif t == "ping":
                 write_frame({"type": "pong"})
             else:

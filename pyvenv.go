@@ -774,12 +774,7 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 	}
 
 	callID = randID()
-	frame, err := encodeFrame(map[string]any{
-		"type":   frameCall,
-		"callID": callID,
-		"func":   funcName,
-		"args":   args,
-	})
+	frame, err := encodeFrame(callFrame{Type: frameCall, CallID: callID, Func: funcName, Args: args})
 	if err != nil {
 		return "", err
 	}
