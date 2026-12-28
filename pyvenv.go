@@ -157,7 +157,7 @@ type Config struct {
 
 	// ResultCacheTTL caps how long a completed-but-not-yet-Awaited call result lingers
 	// before being evicted. Default 15 minutes. Set to a negative value to disable
-	// eviction entirely (results stay until consumed, the Venv dies, or it is Closed).
+	// eviction entirely (results stay until consumed or the Venv is Closed).
 	ResultCacheTTL time.Duration
 
 	// Logger receives diagnostic messages. nil → logs to stderr via [log.Default].
@@ -451,11 +451,6 @@ func (v *Venv) doStart(ctx context.Context) error {
 	stderrRW := v.stderrRW
 	v.mu.Unlock()
 
-	// Reset call tracking from any prior incarnation.
-	v.pendingMu.Lock()
-	v.calls = map[string]*callEntry{}
-	v.pendingMu.Unlock()
-
 	// Start the TTL-eviction goroutine if eviction is enabled and one isn't already running.
 	v.mu.Lock()
 	if v.stopCleanup == nil && v.cfg.ResultCacheTTL > 0 {
@@ -579,8 +574,10 @@ func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain 
 		return
 	}
 	v.state = stateDied
-	v.mu.Unlock()
 
+	// The lock is held until the calls are marked, so that a Start that retries can't have calls of the new
+	// worker among them.
+	//
 	// Mark all pending calls as died. Entries remain in the map so a waiter still parked on
 	// Await sees ErrDied via the consume path; a TTL pass eventually reaps any that no one
 	// Awaits.
@@ -606,6 +603,7 @@ func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain 
 		}
 		close(opCh)
 	}
+	v.mu.Unlock()
 
 	v.fireLiveness(StateDied, diedErr)
 }

@@ -1784,3 +1784,39 @@ func TestCall_WholeFloats(t *testing.T) {
 		t.Errorf("floats = %v, want %v", out, want)
 	}
 }
+
+// TestStart_KeepsResults asserts a restart after a death keeps the results that were not yet claimed, and
+// that the calls the death interrupted still report it.
+func TestStart_KeepsResults(t *testing.T) {
+	v := startVenv(t, Config{MaxWorkers: 2, Sources: []string{`import os, time
+def ok(args): return 7
+def nap(args): time.sleep(60)
+def die(args): os._exit(1)
+`}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	finished, err := v.Call(ctx, "ok", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := v.Call(ctx, "nap", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+		t.Fatalf("die = %v, want ErrDied", err)
+	}
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var out int
+	if err := v.Await(ctx, finished, &out); err != nil || out != 7 {
+		t.Errorf("result from before the death = %d, %v, want 7", out, err)
+	}
+	if err := v.Await(ctx, interrupted, nil); !errors.Is(err, ErrDied) {
+		t.Errorf("interrupted call = %v, want ErrDied", err)
+	}
+}

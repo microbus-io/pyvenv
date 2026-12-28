@@ -193,7 +193,8 @@ A completed call's result is held in an in-memory cache keyed by `callID`
 until either a successful `Await` / `Result` consumes it, or `Config.ResultCacheTTL`
 elapses (default 15 minutes; set negative to disable eviction). A consumed
 result frees the entry immediately; the TTL is the safety net for callers
-that never come back to claim their result.
+that never come back to claim their result. Results survive the death of the
+worker and a new `Start`; a call that the death interrupted returns `ErrDied`.
 
 Single-delivery semantics: only one successful `Await` (or `Result`) per
 `callID`. Concurrent waiters would have one win the delivery and the other
