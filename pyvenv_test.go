@@ -1734,3 +1734,39 @@ func TestNew_DefaultLogger(t *testing.T) {
 		t.Errorf("log = %q, want it to contain %q", buf.String(), want)
 	}
 }
+
+// slowLogger blocks for a while on each error, and with it the goroutine that reads the worker's frames.
+type slowLogger struct{ delay time.Duration }
+
+func (slowLogger) LogInfo(ctx context.Context, msg string, kv ...any)    {}
+func (l slowLogger) LogError(ctx context.Context, msg string, kv ...any) { time.Sleep(l.delay) }
+
+// TestAwait_ResultBeforeDeath asserts a result that the worker wrote before it died is delivered, even if
+// it was still in the pipe when the worker exited.
+func TestAwait_ResultBeforeDeath(t *testing.T) {
+	v := startVenv(t, Config{Logger: slowLogger{delay: time.Second}, Sources: []string{`import os, sys, threading
+def last(args):
+    threading.Timer(0.2, lambda: (sys.stderr.write("last words"), sys.stderr.flush(), os._exit(1))).start()
+    return 7
+`}})
+	// The worker answers an unknown frame with an error frame, which keeps the reader busy in the logger
+	frame, err := encodeFrame(map[string]any{"type": "bogus"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.out.push(frame); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out int
+	if err := v.CallAndAwait(ctx, "last", nil, &out); err != nil || out != 7 {
+		t.Errorf("last = %d, %v, want 7", out, err)
+	}
+	for v.Ready() && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if tail := string(v.TailStdErr()); !strings.Contains(tail, "last words") {
+		t.Errorf("TailStdErr after death = %q, want it to contain the last words", tail)
+	}
+}

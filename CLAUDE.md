@@ -307,6 +307,11 @@ delivered even when ctx has no time left.
   file descriptor 0 at `/dev/null`, so `input()` raises `EOFError` and a subprocess that inherits
   stdin sees EOF. Otherwise either could block on the pipe or swallow a frame.
 
+- **The worker's output pipes are made with `os.Pipe`, not `cmd.StdoutPipe`.** `cmd.Wait` closes
+  the latter as soon as the process exits, which lost a result that the worker had written but the
+  frame reader hadn't read. `waitLoop` lets the readers reach EOF before it declares the worker dead,
+  for at most `drainTimeout`, since a subprocess that outlives the worker can hold the pipes open.
+
 - **The worker ends with `os._exit`, so `atexit` handlers don't run.** It does so when its stdin
   closes, which is how it learns that the Go program is gone. A normal exit joins the executor's
   threads, so a call that never ends would keep an orphaned worker running forever. `Close` kills

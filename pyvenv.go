@@ -409,29 +409,34 @@ func (v *Venv) doStart(ctx context.Context) error {
 		workerPath,
 		"--max-workers", strconv.Itoa(v.cfg.MaxWorkers),
 	)
+	// Pipes for the frames, for stderr, and for whatever Python code prints, which the worker sees as file
+	// descriptor 3. They are not made by cmd because its Wait would close them, along with any result
+	// that the worker wrote before it exited and that was not read yet.
+	var readers, writers [3]*os.File
+	closeAll := func(files [3]*os.File) {
+		for _, f := range files {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}
+	for i := range readers {
+		readers[i], writers[i], err = os.Pipe()
+		if err != nil {
+			closeAll(readers)
+			closeAll(writers)
+			return err
+		}
+	}
+	framesR, stderrR, printsR := readers[0], readers[1], readers[2]
+	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = writers[0], writers[1], writers[2:]
 	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
+	if err == nil {
+		err = cmd.Start()
 	}
-	stdout, err := cmd.StdoutPipe()
+	closeAll(writers) // the child holds its own copies; ours would keep the readers from reaching EOF
 	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	// The worker's stdout carries frames, so whatever Python code prints gets a pipe of its own.
-	// The worker sees it as file descriptor 3.
-	printsR, printsW, err := os.Pipe()
-	if err != nil {
-		return err
-	}
-	cmd.ExtraFiles = []*os.File{printsW}
-	err = cmd.Start()
-	_ = printsW.Close() // the child holds its own copy; ours would keep printsR from reaching EOF
-	if err != nil {
-		_ = printsR.Close()
+		closeAll(readers)
 		return fmt.Errorf("start worker: %w", err)
 	}
 
@@ -461,15 +466,25 @@ func (v *Venv) doStart(ctx context.Context) error {
 
 	// Forward Python's printed output and stderr to the rings. The goroutines use captured writers
 	// because Close clears the fields.
+	var reading sync.WaitGroup
+	reading.Go(func() { _, _ = io.Copy(stdoutRW, printsR) })
+	reading.Go(func() { _, _ = io.Copy(stderrRW, stderrR) })
+	reading.Go(func() { v.readLoop(framesR) })
+	drained := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(stdoutRW, printsR)
-		_ = printsR.Close()
+		reading.Wait()
+		close(drained)
 	}()
-	go func() {
-		_, _ = io.Copy(stderrRW, stderr)
-	}()
-	go v.readLoop(stdout)
-	go v.waitLoop(cmd, exit, out)
+	// drain is called once the worker has exited, to read what is left in the pipes and close them
+	drain := func() {
+		select {
+		case <-drained:
+		case <-time.After(drainTimeout):
+		case <-v.closing.Done():
+		}
+		closeAll(readers)
+	}
+	go v.waitLoop(cmd, exit, out, drain)
 	go func() {
 		if err := out.writeTo(stdin); err != nil {
 			// The worker is gone or going. waitLoop fails its calls.
@@ -514,6 +529,10 @@ func (v *Venv) doStart(ctx context.Context) error {
 	return nil
 }
 
+// drainTimeout bounds the wait for the worker's pipes to reach EOF after it exits. A subprocess that Python
+// code started and that outlives the worker can hold them open.
+const drainTimeout = 2 * time.Second
+
 // run runs a command to completion with its output going to the rings. When ctx ends, the command is killed
 // along with its subprocesses, such as the compilers of a pip build, and the error wraps ctx.Err().
 func (v *Venv) run(ctx context.Context, name string, args ...string) error {
@@ -538,16 +557,18 @@ func (v *Venv) readLoop(r io.Reader) {
 	_ = readFrames(r, v.dispatch)
 }
 
-// waitLoop blocks on the subprocess's exit and transitions to stateDied on unexpected exit.
+// waitLoop blocks on the subprocess's exit and transitions to stateDied on unexpected exit, after the
+// frames that the worker wrote before it exited are dispatched.
 // The Died callback only fires when the worker had previously reached stateReady - dying
 // before Ready is treated as a Start failure and surfaces via Start's return error rather
 // than via the liveness callback (no point telling the caller "it died" when they were
 // never told "it was ready").
-func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue) {
+func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain func()) {
 	diedErr := ErrDied
 	if waitErr := cmd.Wait(); waitErr != nil {
 		diedErr = fmt.Errorf("%w: %v", ErrDied, waitErr)
 	}
+	drain()
 	exit.err = diedErr
 	close(exit.done)
 	// Closed before the pending calls are failed below, so that a Call either is among them or gets an error.
