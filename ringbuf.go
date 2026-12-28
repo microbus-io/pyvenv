@@ -124,6 +124,17 @@ func (r *ringWriter) Tail() []byte {
 	return out
 }
 
+// intact reports whether the active file is still there.
+func (r *ringWriter) intact() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active == nil {
+		return false
+	}
+	_, err := os.Stat(r.active.Name())
+	return err == nil
+}
+
 // Close releases the active file handle. The on-disk files remain.
 func (r *ringWriter) Close() error {
 	r.mu.Lock()

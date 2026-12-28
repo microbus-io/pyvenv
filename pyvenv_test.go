@@ -2028,3 +2028,30 @@ def sabotage(args):
 		t.Errorf("sabotage = %v, want ErrDied", err)
 	}
 }
+
+// TestStart_VanishedBaseDir asserts Start recovers when BaseDir was deleted, such as by a cleaner of temp files.
+func TestStart_VanishedBaseDir(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"import os\ndef die(args): os._exit(1)\ndef hello(args): print('hello')\n"}})
+	ctx := testCtx(t, 30*time.Second)
+	if err := os.RemoveAll(v.cfg.BaseDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CallAndAwait(ctx, "die", nil, nil); !errors.Is(err, ErrDied) {
+		t.Fatalf("die = %v, want ErrDied", err)
+	}
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if info, err := os.Stat(v.cfg.BaseDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("BaseDir = %v, %v, want it private", info, err)
+	}
+	if err := v.CallAndAwait(ctx, "hello", nil, nil); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	for !strings.Contains(string(v.TailStdOut()), "hello") {
+		if ctx.Err() != nil {
+			t.Fatal("TailStdOut doesn't have the output of the new worker")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

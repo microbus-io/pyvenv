@@ -398,12 +398,24 @@ func (v *Venv) metaPath(name string) string {
 	return filepath.Join(v.cfg.BaseDir, "meta", name)
 }
 
-// openRings creates the ring writers, unless a prior Start did.
+// openRings creates the ring writers, along with the directories they are in, unless a prior Start did and
+// nothing has deleted them since, as a cleaner of temp files may.
 func (v *Venv) openRings() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.stdoutRW != nil {
-		return nil
+		if v.stdoutRW.intact() && v.stderrRW.intact() {
+			return nil
+		}
+		_ = v.stdoutRW.Close()
+		_ = v.stderrRW.Close()
+		v.stdoutRW, v.stderrRW = nil, nil
+	}
+	if v.ownsBaseDir {
+		// As private as MkdirTemp made it
+		if err := os.MkdirAll(v.cfg.BaseDir, 0o700); err != nil {
+			return err
+		}
 	}
 	stdoutRW, err := newRingWriter(v.metaPath(""), "stdout", v.cfg.OutputBufferKB*1024)
 	if err != nil {
