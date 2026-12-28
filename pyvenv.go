@@ -138,8 +138,10 @@ type Config struct {
 	Sources []string
 
 	// Requirements is the list of pip packages to install at Start time. Empty list
-	// skips the pip install pass. Identical to the lines of a requirements.txt; commas
-	// and version specifiers in entries are passed through to pip as-is.
+	// skips the pip install pass. Each entry is a line of a requirements.txt, and pip reads
+	// them from such a file, so comments, options that a file may have and ${VAR} references
+	// work, but options of the command line alone, such as --upgrade, do not. A relative path
+	// in a -r or -c line is relative to <BaseDir>/meta.
 	Requirements []string
 
 	// MaxWorkers is the size of the Python ThreadPoolExecutor that serves concurrent
@@ -449,11 +451,15 @@ func (v *Venv) installRequirements(ctx context.Context) error {
 	v.logStart(ctx, "pip install", "packages", len(v.cfg.Requirements))
 	// An install that fails can leave the venv changed, so the marker no longer describes it
 	_ = os.Remove(v.metaPath(requirementsMarker))
-	args := append([]string{"install"}, v.cfg.Requirements...)
-	if err := v.run(ctx, pipPath(v.venvDir()), args...); err != nil {
+	// pip reads the requirements from what becomes the marker once they are installed
+	pending := v.metaPath("requirements.txt")
+	if err := os.WriteFile(pending, []byte(want), 0o644); err != nil {
 		return err
 	}
-	_ = os.WriteFile(v.metaPath(requirementsMarker), []byte(want), 0o644)
+	if err := v.run(ctx, pipPath(v.venvDir()), "install", "-r", pending); err != nil {
+		return err
+	}
+	_ = os.Rename(pending, v.metaPath(requirementsMarker))
 	return nil
 }
 

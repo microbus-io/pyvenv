@@ -129,8 +129,12 @@ Subsequent Starts compare current Requirements against this file; if unchanged, 
 is skipped. The marker is removed before the venv is created and before each pip install, so it
 never outlives the packages it lists.
 
+pip reads the requirements from `BaseDir/meta/requirements.txt`, which is renamed to the marker once
+they are installed. Passing them as arguments would be a different syntax: a file can have comments,
+for one.
+
 A SHA256 (or any hash) would work too, but adds nothing — pip cares about the order of
-arguments to `pip install`, so any reorder is a "real" change. The literal joined string is
+requirements, so any reorder is a "real" change. The literal joined string is
 identical-on-the-byte-for-byte basis to "what we'd hand pip," and it's debuggable: `cat
 .requirements` shows you exactly what's installed.
 

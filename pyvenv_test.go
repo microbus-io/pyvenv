@@ -1280,7 +1280,7 @@ func TestStart_Requirements(t *testing.T) {
 
 	cfg := Config{
 		BaseDir:      t.TempDir(),
-		Requirements: []string{wheel},
+		Requirements: []string{"# As in a requirements.txt", wheel + "  # a comment"},
 		Sources:      []string{"import pyvenvprobe\ndef value(args): return pyvenvprobe.VALUE\n"},
 	}
 	check := func() {
