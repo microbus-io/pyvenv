@@ -181,7 +181,8 @@ The cost: callers do ~5 lines of file-reading boilerplate. Acceptable.
 `normalizeFloats` walks the result's tokens and rewrites a number with a fraction or an exponent as Go writes a
 `float64`, since `Unmarshal` refuses `3.0` for an integer and Python writes `6 / 2` as `3.0`. Integer literals pass
 verbatim. A whole float below 2^64 is written with all of its digits, since the shortest form that round-trips to the
-float, `1152921504606847000` for 2^60, is a different integer.
+float, `1152921504606847000` for 2^60, is a different integer. `-0.0` becomes `-0`, which `Unmarshal` refuses for an
+unsigned integer. Writing `0` instead would silently drop the sign for a caller that reads a float.
 
 A Python dict such as `{1: "a", "1": "b"}` is written with a duplicate name. Allowing duplicates in the caller's
 `Unmarshal` is not enough, since v2 merges the values of a repeated name when they are objects. `normalizeFloats`
@@ -328,12 +329,15 @@ delivered even when ctx has no time left.
   frame reader hadn't read. `waitLoop` lets the readers reach EOF before it declares the worker dead,
   for at most `drainTimeout`, since a subprocess that outlives the worker can hold the pipes open.
 
-- **The worker ends with `os._exit`, so `atexit` handlers don't run.** It does so when its stdin
+- **The worker ends with `os._exit`, so `atexit` handlers don't run.** `Close` kills the
+  worker, so they can't be relied on in any case. The worker calls `os._exit` when its stdin
   closes, which is how it learns that the Go program is gone. A normal exit joins the executor's
   threads, so a call that never ends would keep an orphaned worker running forever. A thread of its
   own reads stdin, so that the worker notices even while the sources are loading. They load on the
-  main thread, not the other way around, since some imports only work there. `Close` kills
-  the worker anyway, so handlers could not be relied on before either.
+  main thread, not the other way around, since some imports only work there. The thread needs the
+  GIL to act on the end of stdin, so native code that holds the GIL keeps an orphaned worker alive
+  until it returns. Nothing in portable Python gets around that: it takes a C signal handler or
+  Linux's `PR_SET_PDEATHSIG`, which fires when the parent's *thread* exits and so misfires under Go.
 
 - **`Start` does not pre-warm the worker for tests.** Each test that spins up a `Venv` pays
   the full bootstrap cost (`python3 -m venv` is ~1s on a fast Mac, slower on Linux). Tests

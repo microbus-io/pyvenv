@@ -189,7 +189,7 @@ The arguments and the result are encoded with `encoding/json/v2`:
 - A string in the arguments that is not valid UTF-8 fails `Call` with an error.
 - A `time.Duration` is an integer of nanoseconds, both ways.
 - Integers are exact at any size that the Go type holds. A whole float, such as `6 / 2`, which Python writes as `3.0`,
-  can be read into a Go integer.
+  can be read into a Go integer. The exception is `-0.0`, which keeps its sign and so can't be read into an unsigned one.
 - Arguments that Python refuses to decode fail the call. By default these include integers of more than 4,300 digits and
   very deep nesting.
 - When two keys of a dict have the same JSON name, such as `1` and `"1"`, the last one wins.
