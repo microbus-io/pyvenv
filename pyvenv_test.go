@@ -2226,3 +2226,23 @@ func TestIndirectRequirement(t *testing.T) {
 		}
 	}
 }
+
+// TestCall_InterruptFork asserts a child that Python code forks heeds SIGINT, as any Python process does.
+func TestCall_InterruptFork(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import os, signal, time
+def interrupt(args):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.write(w, b"x")
+        time.sleep(3)
+        os._exit(42)
+    os.read(r, 1)
+    os.kill(pid, signal.SIGINT)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+`}})
+	var status int
+	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "interrupt", nil, &status); err != nil || status != 1 {
+		t.Errorf("interrupt = %d, %v, want 1", status, err)
+	}
+}

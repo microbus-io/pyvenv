@@ -208,6 +208,8 @@ def main():
     # the Go program, which may want to finish its calls first; the worker exits when its frames end.
     # Not SIG_IGN, which the subprocesses of Python code would inherit.
     signal.signal(signal.SIGINT, lambda signum, frame: None)
+    # Nor should a child that Python code forks ignore it
+    os.register_at_fork(after_in_child=lambda: signal.signal(signal.SIGINT, signal.default_int_handler))
     global _pid
     _pid = os.getpid()
     sys.stdout.reconfigure(line_buffering=True)
