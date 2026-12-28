@@ -2192,3 +2192,17 @@ func TestConfig_RelativeBaseDir(t *testing.T) {
 		t.Errorf("BaseDir after Close = %v, %v, want it empty", entries, err)
 	}
 }
+
+// TestStart_UnreportableFailure asserts a worker that can neither respond nor report why exits, even if a thread of
+// Python code is running, rather than leave Start waiting.
+func TestStart_UnreportableFailure(t *testing.T) {
+	requirePython3(t)
+	v := newVenv(t, Config{Sources: []string{`import os, threading, time
+threading.Thread(target=time.sleep, args=(20,)).start()
+os.close(2)
+os.close(3)
+`}})
+	if err := v.Start(testCtx(t, 10*time.Second)); !errors.Is(err, ErrDied) {
+		t.Errorf("Start = %v, want ErrDied", err)
+	}
+}

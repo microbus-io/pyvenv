@@ -103,6 +103,14 @@ def decode_frame(body):
         return {"type": "bad_call", "callID": match.group(1).decode("ascii"), "error": e}
 
 
+def die():
+    """Ends the worker because of the current exception, even if that can't be reported."""
+    try:
+        traceback.print_exc()
+    finally:
+        os._exit(1)
+
+
 def read_loop(frames):
     # Runs on a thread of its own, so that the worker exits as soon as the Go program is gone, even while
     # the main thread is loading sources. A normal exit would wait for the running calls, which may never end.
@@ -114,8 +122,7 @@ def read_loop(frames):
             frames.put(decode_frame(body))
             del body  # not to hold on to a large one while waiting for the next
     except BaseException:
-        traceback.print_exc()
-        os._exit(1)
+        die()
 
 
 def _attempt(describe, fallback):
@@ -195,10 +202,7 @@ def run_call(call_id, func_name, args):
             fail_call(call_id, e)
         except BaseException:
             # Without a response the caller would wait for good. The end of the worker fails its calls.
-            try:
-                traceback.print_exc()
-            finally:
-                os._exit(1)
+            die()
 
 
 def restore_signals():
@@ -249,8 +253,7 @@ def main():
                 })
             del frame  # not to hold on to large args while waiting for the next
     except BaseException:
-        traceback.print_exc()
-        os._exit(1)
+        die()
 
 
 if __name__ == "__main__":
