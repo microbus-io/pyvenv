@@ -128,7 +128,7 @@ def _err_payload(e):
     }
 
 
-def handle_define(op_id, sources):
+def handle_define(sources):
     try:
         for i, code in enumerate(sources):
             # Compiled one by one, so that each can have its own `from __future__` imports and tracebacks
@@ -136,11 +136,9 @@ def handle_define(op_id, sources):
             filename = "<Sources[%d]>" % i
             linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
             exec(compile(code, filename, "exec", dont_inherit=True), GLOBALS)
-        write_frame({"type": "op_done", "opID": op_id, "ok": True})
+        write_frame({"type": "ready", "ok": True})
     except BaseException as e:  # including SystemExit, which would end the worker
-        frame = {"type": "op_done", "opID": op_id, "ok": False}
-        frame.update(_err_payload(e))
-        write_frame(frame)
+        write_frame({"type": "ready", "ok": False, **_err_payload(e)})
 
 
 def _run_call(func_name, args):
@@ -186,14 +184,12 @@ def main():
     frames = queue.SimpleQueue()
     threading.Thread(target=read_loop, args=(frames,), daemon=True).start()
 
-    write_frame({"type": "ready"})
-
     try:
         while True:
             frame = frames.get()
             t = frame.get("type")
             if t == "define":
-                handle_define(frame.get("opID"), frame.get("sources") or [])
+                handle_define(frame.get("sources") or [])
             elif t == "call":
                 handle_call(executor, frame.get("callID"), frame.get("func"), frame.get("args"))
             elif t == "bad_call":  # from decode_frame, not from the wire

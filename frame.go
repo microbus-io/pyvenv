@@ -37,7 +37,6 @@ const (
 	frameDefine   = "define"
 	frameCall     = "call"
 	frameReady    = "ready"
-	frameOpDone   = "op_done"
 	frameCallDone = "call_done"
 	frameError    = "error"
 )
@@ -130,7 +129,6 @@ func (q *frameQueue) writeTo(w io.Writer) error {
 // beyond 2^53 reach the caller's type exactly.
 type inboundFrame struct {
 	Type         string         `json:"type"`
-	OpID         string         `json:"opID"`
 	CallID       string         `json:"callID"`
 	OK           bool           `json:"ok"`
 	ErrorMessage string         `json:"errorMessage"`

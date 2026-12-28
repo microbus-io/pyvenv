@@ -34,7 +34,7 @@ import (
 // than the pipe holds, and that the call completes once the worker reads again.
 func TestCall_WorkerNotReading(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"def size(args): return len(args)\n"}})
-	if err := v.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+	if err := v.worker.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
 	const size = 4 << 20
@@ -52,7 +52,7 @@ func TestCall_WorkerNotReading(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("Call blocked on a worker that is not reading")
 	}
-	if err := v.cmd.Process.Signal(syscall.SIGCONT); err != nil {
+	if err := v.worker.cmd.Process.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
 	}
 	if t.Failed() {
@@ -112,7 +112,7 @@ func TestStart_CtxEndsSubprocesses(t *testing.T) {
 // as well as to the Go program.
 func TestCall_AfterInterrupt(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"import time\ndef nap(args):\n    time.sleep(1)\n    return 1\n"}})
-	if err := v.cmd.Process.Signal(syscall.SIGINT); err != nil {
+	if err := v.worker.cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

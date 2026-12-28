@@ -68,12 +68,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -183,24 +181,14 @@ type Venv struct {
 
 	mu       sync.Mutex
 	state    venvState
-	cmd      *exec.Cmd
-	exit     *workerExit // the exit of cmd
-	stdin    io.WriteCloser
-	out      *frameQueue // frames on their way to the current worker; closed when it exits
+	worker   *worker // the current one, which may have exited; nil before Start and after Close
 	stdoutRW *ringWriter
 	stderrRW *ringWriter
 
-	// workerReadyOnce + workerReadyCh signal the worker's initial "ready" frame.
-	// Replaced at the start of each doStart so retries after StateDied work cleanly.
-	workerReadyOnce sync.Once
-	workerReadyCh   chan struct{}
-
 	// Call tracking. Each Call inserts an entry; completeCall stores the terminal result
 	// and closes the entry's done channel; Await/Result observe done and atomically consume.
-	pendingMu   sync.Mutex
-	calls       map[string]*callEntry
-	pendingOp   string
-	pendingOpCh chan opResult
+	pendingMu sync.Mutex
+	calls     map[string]*callEntry
 
 	cleanupOnce sync.Once // starts cleanupLoop on the first Start
 
@@ -243,13 +231,6 @@ type callEntry struct {
 	completedAt time.Time  // when result was stored; used for TTL eviction
 }
 
-// workerExit reports the exit of one worker subprocess. err is set before done is closed, and wraps
-// [ErrDied].
-type workerExit struct {
-	done chan struct{}
-	err  error
-}
-
 // complete records the outcome of the call and wakes its waiters. The first outcome stands: a frame can still be
 // read after the worker's death has failed the call. The caller holds pendingMu.
 func (e *callEntry) complete(res callResult) {
@@ -261,12 +242,6 @@ func (e *callEntry) complete(res callResult) {
 	e.result = res
 	e.completedAt = time.Now()
 	close(e.done)
-}
-
-type opResult struct {
-	ok      bool
-	errMsg  string
-	errType string
 }
 
 // New constructs a Venv. The Python subprocess is not spawned; the caller must call [Venv.Start].
@@ -345,8 +320,6 @@ func (v *Venv) start(ctx context.Context) error {
 		return nil
 	}
 	v.state = stateStarting
-	v.workerReadyOnce = sync.Once{}
-	v.workerReadyCh = make(chan struct{})
 	v.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -363,195 +336,122 @@ func (v *Venv) start(ctx context.Context) error {
 	return err
 }
 
-// doStart runs the bootstrap → pip install → spawn worker → load sources → wait-ready sequence.
-// On success the Venv is in stateReady and the LivenessCallback has fired with StateReady.
+// doStart gets the venv ready, spawns a worker and has it load the sources. On success the Venv is in
+// stateReady and the LivenessCallback has been told.
 func (v *Venv) doStart(ctx context.Context) error {
-	venvDir := filepath.Join(v.cfg.BaseDir, "venv")
-	metaDir := filepath.Join(v.cfg.BaseDir, "meta")
-
-	// Set up ring writers (idempotent — first Start creates, subsequent reuse).
-	v.mu.Lock()
-	if v.stdoutRW == nil {
-		rw, err := newRingWriter(metaDir, "stdout", v.cfg.OutputBufferKB*1024)
-		if err != nil {
-			v.mu.Unlock()
-			return err
-		}
-		v.stdoutRW = rw
+	if err := v.openRings(); err != nil {
+		return err
 	}
-	if v.stderrRW == nil {
-		rw, err := newRingWriter(metaDir, "stderr", v.cfg.OutputBufferKB*1024)
-		if err != nil {
-			v.mu.Unlock()
-			return err
-		}
-		v.stderrRW = rw
+	if err := v.ensureVenv(ctx); err != nil {
+		return fmt.Errorf("create venv: %w", err)
 	}
-	v.mu.Unlock()
-
-	// Bootstrap the venv if needed. The marker is there only while the venv is being created, so finding it
-	// means that an earlier creation was interrupted, which can leave a python binary with no pip.
-	creatingPath := filepath.Join(metaDir, ".creating")
-	requirementsPath := filepath.Join(metaDir, ".requirements")
-	_, err := os.Stat(creatingPath)
-	interrupted := err == nil
-	if interrupted || !venvBinaryExists(venvDir) {
-		v.logInfo(ctx, "creating venv", "dir", venvDir)
-		if err := os.WriteFile(creatingPath, nil, 0o644); err != nil {
-			return fmt.Errorf("create venv: %w", err)
-		}
-		// A new venv has none of the packages that the marker lists
-		if err := os.Remove(requirementsPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("create venv: %w", err)
-		}
-		if err := v.run(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", venvDir); err != nil {
-			return fmt.Errorf("create venv: %w", err)
-		}
-		if err := os.Remove(creatingPath); err != nil {
-			return fmt.Errorf("create venv: %w", err)
-		}
+	if err := v.installRequirements(ctx); err != nil {
+		return fmt.Errorf("pip install: %w", err)
 	}
-
-	// Run pip install if Requirements changed since the last successful install.
-	if len(v.cfg.Requirements) > 0 {
-		want := strings.Join(v.cfg.Requirements, "\n")
-		got, _ := os.ReadFile(requirementsPath)
-		if string(got) != want {
-			// Only their number, since a requirement can be a URL with credentials in it
-			v.logInfo(ctx, "pip install", "packages", len(v.cfg.Requirements))
-			// An install that fails can leave the venv changed, so the marker no longer describes it
-			_ = os.Remove(requirementsPath)
-			args := append([]string{"install"}, v.cfg.Requirements...)
-			if err := v.run(ctx, pipPath(venvDir), args...); err != nil {
-				return fmt.Errorf("pip install: %w", err)
-			}
-			_ = os.WriteFile(requirementsPath, []byte(want), 0o644)
-		}
-	}
-
-	// Write worker.py and spawn it.
-	workerPath := filepath.Join(metaDir, "worker.py")
-	if err := os.WriteFile(workerPath, workerPySource, 0o644); err != nil {
-		return fmt.Errorf("write worker.py: %w", err)
-	}
-	cmd := exec.Command(pythonPath(venvDir),
-		workerPath,
-		"--max-workers", strconv.Itoa(v.cfg.MaxWorkers),
-	)
-	// Pipes for the frames, for stderr, and for whatever Python code prints, which the worker sees as file
-	// descriptor 3. They are not made by cmd because its Wait would close them, along with any result
-	// that the worker wrote before it exited and that was not read yet.
-	var readers, writers [3]*os.File
-	closeAll := func(files [3]*os.File) {
-		for _, f := range files {
-			if f != nil {
-				_ = f.Close()
-			}
-		}
-	}
-	for i := range readers {
-		readers[i], writers[i], err = os.Pipe()
-		if err != nil {
-			closeAll(readers)
-			closeAll(writers)
-			return err
-		}
-	}
-	framesR, stderrR, printsR := readers[0], readers[1], readers[2]
-	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = writers[0], writers[1], writers[2:]
-	stdin, err := cmd.StdinPipe()
-	if err == nil {
-		err = cmd.Start()
-	}
-	closeAll(writers) // the child holds its own copies; ours would keep the readers from reaching EOF
-	if err != nil {
-		closeAll(readers)
-		return fmt.Errorf("start worker: %w", err)
-	}
-
-	out := newFrameQueue()
-	exit := &workerExit{done: make(chan struct{})}
-	v.mu.Lock()
-	v.cmd = cmd
-	v.exit = exit
-	v.stdin = stdin
-	v.out = out
-	stdoutRW := v.stdoutRW
-	stderrRW := v.stderrRW
-	v.mu.Unlock()
-
 	if v.cfg.ResultCacheTTL > 0 {
 		v.cleanupOnce.Do(func() { go v.cleanupLoop(v.cfg.ResultCacheTTL) })
 	}
-
-	// Forward Python's printed output and stderr to the rings. The goroutines use captured writers
-	// because Close clears the fields.
-	var reading sync.WaitGroup
-	reading.Go(func() { _, _ = io.Copy(stdoutRW, printsR) })
-	reading.Go(func() { _, _ = io.Copy(stderrRW, stderrR) })
-	reading.Go(func() { v.readLoop(framesR) })
-	drained := make(chan struct{})
-	go func() {
-		reading.Wait()
-		close(drained)
-	}()
-	// drain is called once the worker has exited, to read what is left in the pipes and close them
-	drain := func() {
-		select {
-		case <-drained:
-		case <-time.After(drainTimeout):
-		case <-v.closing.Done():
-		}
-		closeAll(readers)
+	w, err := v.spawnWorker()
+	if err != nil {
+		return err
 	}
-	go v.waitLoop(cmd, exit, out, drain)
-	go func() {
-		if err := out.writeTo(stdin); err != nil {
-			// The worker is gone or going. waitLoop fails its calls.
-			out.close(fmt.Errorf("%w: %v", ErrDied, err))
-		}
-	}()
-
-	// abandon kills the partially-started worker and waits for it to exit, so that none of it is left
-	// to interfere with the worker of a retry.
-	abandon := func() {
-		_ = stdin.Close()
-		_ = cmd.Process.Kill()
-		<-exit.done
+	if err := w.load(ctx, v.cfg.Sources); err != nil {
+		w.kill()
+		<-w.exited
+		return fmt.Errorf("load sources: %w", err)
 	}
 
-	// Wait for worker's ready frame.
-	if err := v.waitReady(ctx, exit); err != nil {
-		abandon()
-		return fmt.Errorf("waiting for worker ready: %w", err)
-	}
-
-	// Load embedded sources via one Define frame.
-	if len(v.cfg.Sources) > 0 {
-		if err := v.define(ctx, v.cfg.Sources, out, exit); err != nil {
-			abandon()
-			return fmt.Errorf("define sources: %w", err)
-		}
-	}
-
-	// waitLoop closes exit.done before it takes the lock to look at the state, so a worker that exits
+	// waitLoop closes w.exited before it takes the lock to look at the state, so a worker that exits
 	// around now is seen either here or there.
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	select {
-	case <-exit.done:
-		v.mu.Unlock()
-		return fmt.Errorf("start worker: %w", exit.err)
+	case <-w.exited:
+		return fmt.Errorf("start worker: %w", w.exitErr)
 	default:
 	}
 	v.state = stateReady
 	v.fireLiveness(StateReady, nil)
-	v.mu.Unlock()
 	return nil
 }
 
-// drainTimeout bounds the wait for the worker's pipes to reach EOF after it exits. A subprocess that Python
-// code started and that outlives the worker can hold them open.
-const drainTimeout = 2 * time.Second
+func (v *Venv) venvDir() string {
+	return filepath.Join(v.cfg.BaseDir, "venv")
+}
+
+func (v *Venv) metaPath(name string) string {
+	return filepath.Join(v.cfg.BaseDir, "meta", name)
+}
+
+// openRings creates the ring writers, unless a prior Start did.
+func (v *Venv) openRings() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.stdoutRW != nil {
+		return nil
+	}
+	stdoutRW, err := newRingWriter(v.metaPath(""), "stdout", v.cfg.OutputBufferKB*1024)
+	if err != nil {
+		return err
+	}
+	stderrRW, err := newRingWriter(v.metaPath(""), "stderr", v.cfg.OutputBufferKB*1024)
+	if err != nil {
+		_ = stdoutRW.Close()
+		return err
+	}
+	v.stdoutRW, v.stderrRW = stdoutRW, stderrRW
+	return nil
+}
+
+// Markers in the meta directory
+const (
+	creatingMarker     = ".creating"     // there only while the venv is being created
+	requirementsMarker = ".requirements" // the requirements that are installed in the venv
+)
+
+// ensureVenv creates the venv unless there is one. Finding the creatingMarker means that an earlier creation
+// was interrupted, which can leave a python binary with no pip.
+func (v *Venv) ensureVenv(ctx context.Context) error {
+	_, err := os.Stat(v.metaPath(creatingMarker))
+	interrupted := err == nil
+	if !interrupted && venvBinaryExists(v.venvDir()) {
+		return nil
+	}
+	v.logInfo(ctx, "creating venv", "dir", v.venvDir())
+	if err := os.WriteFile(v.metaPath(creatingMarker), nil, 0o644); err != nil {
+		return err
+	}
+	// A new venv has none of the packages that the marker lists
+	if err := os.Remove(v.metaPath(requirementsMarker)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := v.run(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", v.venvDir()); err != nil {
+		return err
+	}
+	return os.Remove(v.metaPath(creatingMarker))
+}
+
+// installRequirements runs pip install if the requirements changed since the last successful install.
+func (v *Venv) installRequirements(ctx context.Context) error {
+	if len(v.cfg.Requirements) == 0 {
+		return nil
+	}
+	want := strings.Join(v.cfg.Requirements, "\n")
+	got, _ := os.ReadFile(v.metaPath(requirementsMarker))
+	if string(got) == want {
+		return nil
+	}
+	// Only their number, since a requirement can be a URL with credentials in it
+	v.logInfo(ctx, "pip install", "packages", len(v.cfg.Requirements))
+	// An install that fails can leave the venv changed, so the marker no longer describes it
+	_ = os.Remove(v.metaPath(requirementsMarker))
+	args := append([]string{"install"}, v.cfg.Requirements...)
+	if err := v.run(ctx, pipPath(v.venvDir()), args...); err != nil {
+		return err
+	}
+	_ = os.WriteFile(v.metaPath(requirementsMarker), []byte(want), 0o644)
+	return nil
+}
 
 // run runs a command to completion with its output going to the rings. When ctx ends, the command is killed
 // along with its subprocesses, such as the compilers of a pip build, and the error wraps ctx.Err().
@@ -572,156 +472,6 @@ func (v *Venv) run(ctx context.Context, name string, args ...string) error {
 	return err
 }
 
-// readLoop dispatches incoming frames until the worker's stdout closes.
-func (v *Venv) readLoop(r io.Reader) {
-	_ = readFrames(r, v.dispatch)
-}
-
-// waitLoop blocks on the subprocess's exit and transitions to stateDied on unexpected exit, after the
-// frames that the worker wrote before it exited are dispatched.
-// The Died callback only fires when the worker had previously reached stateReady - dying
-// before Ready is treated as a Start failure and surfaces via Start's return error rather
-// than via the liveness callback (no point telling the caller "it died" when they were
-// never told "it was ready").
-func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain func()) {
-	diedErr := ErrDied
-	if waitErr := cmd.Wait(); waitErr != nil {
-		diedErr = fmt.Errorf("%w: %v", ErrDied, waitErr)
-	}
-	drain()
-	exit.err = diedErr
-	close(exit.done)
-	// Closed before the pending calls are failed below, so that a Call either is among them or gets an error.
-	out.close(diedErr)
-	v.mu.Lock()
-	// A failed Start returns once exit.done is closed, so a retry can have replaced this worker by now
-	if v.state != stateReady || v.exit != exit {
-		v.mu.Unlock()
-		return
-	}
-	v.state = stateDied
-
-	// The lock is held until the calls are failed, so that a Start that retries can't have calls of the new
-	// worker among them. They stay in the map for their callers to find out.
-	v.pendingMu.Lock()
-	for _, entry := range v.calls {
-		entry.complete(callResult{err: diedErr})
-	}
-	v.pendingMu.Unlock()
-	v.fireLiveness(StateDied, diedErr)
-	v.mu.Unlock()
-}
-
-// dispatch routes a single received frame to the appropriate handler.
-func (v *Venv) dispatch(frame *inboundFrame) {
-	if frame.decodeErr != nil {
-		v.logError(context.Background(), "worker sent a malformed frame",
-			"type", frame.Type, "callID", frame.CallID, "error", frame.decodeErr)
-	}
-	if frame.Traceback != "" {
-		// Written before the waiter is released, so that TailStdErr has it once Await or Start returns.
-		v.mu.Lock()
-		stderrRW := v.stderrRW
-		v.mu.Unlock()
-		if stderrRW != nil {
-			_, _ = stderrRW.Write([]byte(frame.Traceback))
-		}
-	}
-	switch frame.Type {
-	case frameReady:
-		v.workerReadyOnce.Do(func() {
-			close(v.workerReady())
-		})
-	case frameOpDone:
-		v.completeOp(frame.OpID, opResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType})
-	case frameCallDone:
-		v.completeCall(frame)
-	case frameError:
-		v.logError(context.Background(), "worker reported error",
-			"errorType", frame.ErrorType, "errorMessage", frame.ErrorMessage)
-	}
-}
-
-// workerReady is a getter that captures the ready channel under the mutex so the read inside
-// workerReadyOnce.Do sees a consistent value across Start retries.
-func (v *Venv) workerReady() chan struct{} {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.workerReadyCh
-}
-
-// waitReady blocks until the worker's ready frame arrives, the worker exits, or ctx expires.
-func (v *Venv) waitReady(ctx context.Context, exit *workerExit) error {
-	select {
-	case <-v.workerReady():
-		return nil
-	case <-exit.done:
-		return exit.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// define sends one define frame carrying the Python sources and waits for the
-// matching op_done frame. It returns early if the worker exits.
-func (v *Venv) define(ctx context.Context, sources []string, out *frameQueue, exit *workerExit) error {
-	opID := randID()
-	ch := make(chan opResult, 1)
-
-	v.pendingMu.Lock()
-	v.pendingOp = opID
-	v.pendingOpCh = ch
-	v.pendingMu.Unlock()
-
-	frame, err := encodeFrame(map[string]any{
-		"type":    frameDefine,
-		"opID":    opID,
-		"sources": sources,
-	})
-	if err == nil {
-		err = out.push(frame)
-	}
-	if err != nil {
-		v.pendingMu.Lock()
-		v.pendingOp = ""
-		v.pendingOpCh = nil
-		v.pendingMu.Unlock()
-		return err
-	}
-
-	select {
-	case res := <-ch:
-		if !res.ok {
-			return fmt.Errorf("define failed: %s: %s", res.errType, res.errMsg)
-		}
-		return nil
-	case <-exit.done:
-		return exit.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// completeOp delivers the result of a pending state op (define) to its waiter.
-func (v *Venv) completeOp(opID string, res opResult) {
-	v.pendingMu.Lock()
-	if v.pendingOp != opID {
-		v.pendingMu.Unlock()
-		return
-	}
-	ch := v.pendingOpCh
-	v.pendingOp = ""
-	v.pendingOpCh = nil
-	v.pendingMu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- res:
-		default:
-		}
-		close(ch)
-	}
-}
-
 // Call asynchronously invokes a named Python function with the given JSON-marshaled args.
 // Returns a callID that the caller passes to [Venv.Await] or [Venv.Result] to retrieve the
 // result. Call does not block on Python execution; it validates state, registers the call,
@@ -740,7 +490,7 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 	}
 	v.mu.Lock()
 	state := v.state
-	out := v.out
+	w := v.worker
 	v.mu.Unlock()
 	switch state {
 	case stateInit, stateStarting:
@@ -764,7 +514,7 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 	v.calls[callID] = entry
 	v.pendingMu.Unlock()
 
-	err = out.push(frame)
+	err = w.out.push(frame)
 	if err != nil {
 		v.forget(callID)
 		return "", err
@@ -796,16 +546,25 @@ func (v *Venv) wait(ctx context.Context, window <-chan time.Time, callID string,
 	if err != nil {
 		return false, err
 	}
+	if !waitDone(ctx, window, entry.done) {
+		return false, ctx.Err()
+	}
+	return true, v.consume(callID, entry, result)
+}
+
+// waitDone blocks until done is closed, window delivers, or ctx ends, and reports whether done is closed, even if
+// another of these happened as well.
+func waitDone(ctx context.Context, window <-chan time.Time, done <-chan struct{}) bool {
 	select {
-	case <-entry.done:
+	case <-done:
 	case <-window:
 	case <-ctx.Done():
 	}
 	select {
-	case <-entry.done:
-		return true, v.consume(callID, entry, result)
+	case <-done:
+		return true
 	default:
-		return false, ctx.Err()
+		return false
 	}
 }
 
@@ -1011,18 +770,10 @@ func (v *Venv) TailStdErr() []byte {
 // ends first.
 func (v *Venv) Close(ctx context.Context) error {
 	if !v.closed.CompareAndSwap(false, true) {
-		select {
-		case <-v.closeDone:
+		if waitDone(ctx, nil, v.closeDone) {
 			return nil
-		case <-ctx.Done():
 		}
-		// Both can be ready, in which case the Venv is closed
-		select {
-		case <-v.closeDone:
-			return nil
-		default:
-			return ctx.Err()
-		}
+		return ctx.Err()
 	}
 	defer close(v.closeDone)
 	// Interrupt a Start in progress and wait for it to return, so that it can't go on to spawn a worker
@@ -1033,32 +784,16 @@ func (v *Venv) Close(ctx context.Context) error {
 
 	v.mu.Lock()
 	v.state = stateClosed
-	cmd := v.cmd
-	exit := v.exit
-	stdin := v.stdin
-	out := v.out
-	stdoutRW := v.stdoutRW
-	stderrRW := v.stderrRW
-	v.cmd = nil
-	v.stdin = nil
-	v.stdoutRW = nil
-	v.stderrRW = nil
-	baseDir := v.cfg.BaseDir
+	w, stdoutRW, stderrRW := v.worker, v.stdoutRW, v.stderrRW
+	v.worker, v.stdoutRW, v.stderrRW = nil, nil, nil
 	v.mu.Unlock()
 
-	if out != nil {
-		out.close(ErrClosed)
-	}
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if w != nil {
+		w.out.close(ErrClosed)
+		w.kill()
 	}
 	if stdoutRW != nil {
 		_ = stdoutRW.Close()
-	}
-	if stderrRW != nil {
 		_ = stderrRW.Close()
 	}
 
@@ -1072,14 +807,14 @@ func (v *Venv) Close(ctx context.Context) error {
 	v.pendingMu.Unlock()
 
 	// A worker that is still exiting could write to BaseDir while it is removed
-	if exit != nil {
+	if w != nil {
 		select {
-		case <-exit.done:
+		case <-w.exited:
 		case <-ctx.Done():
 		}
 	}
 	if v.ownsBaseDir {
-		_ = os.RemoveAll(baseDir)
+		_ = os.RemoveAll(v.cfg.BaseDir)
 	}
 	return nil
 }

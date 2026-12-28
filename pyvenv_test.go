@@ -638,7 +638,7 @@ func TestLivenessCallback_Died(t *testing.T) {
 
 	// Kill the worker directly to simulate a crash.
 	v.mu.Lock()
-	cmd := v.cmd
+	cmd := v.worker.cmd
 	v.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
 		t.Fatal("no worker process to kill")
@@ -700,7 +700,7 @@ def slow(args):
 	time.Sleep(100 * time.Millisecond)
 
 	v.mu.Lock()
-	cmd := v.cmd
+	cmd := v.worker.cmd
 	v.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -1387,7 +1387,7 @@ func TestCompleteCall_AfterClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	v.dispatch(&inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+	v.dispatch(nil, &inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
 
 	if err := v.Await(context.Background(), "a", nil); !errors.Is(err, ErrClosed) {
 		t.Errorf("Await = %v, want ErrClosed", err)
@@ -1405,7 +1405,7 @@ func TestCompleteCall_RacesClose(t *testing.T) {
 		v.calls["a"] = &callEntry{funcName: "f", done: make(chan struct{})}
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			v.dispatch(&inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+			v.dispatch(nil, &inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
 		})
 		_ = v.Close(context.Background())
 		wg.Wait()
@@ -1644,13 +1644,24 @@ func TestCall_RacesClose(t *testing.T) {
 	wg.Wait()
 }
 
+// slowSource takes a minute to load. It leaves a file by which loadingSources tells that it began.
+const slowSource = `import sys, time
+open(sys.argv[0] + ".loading", "w").close()
+time.sleep(60)
+`
+
+func loadingSources(v *Venv) bool {
+	_, err := os.Stat(v.metaPath("worker.py.loading"))
+	return err == nil
+}
+
 // TestClose_DuringStart asserts Close interrupts a Start in progress, at any stage of it, and leaves
 // nothing behind.
 func TestClose_DuringStart(t *testing.T) {
 	hasPython3(t)
 	closeWhen := func(t *testing.T, reached func(v *Venv) bool) {
 		t.Helper()
-		v, err := New(Config{Sources: []string{"import time\ntime.sleep(30)\n"}})
+		v, err := New(Config{Sources: []string{slowSource}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -1679,11 +1690,7 @@ func TestClose_DuringStart(t *testing.T) {
 		closeWhen(t, func(v *Venv) bool { return venvBinaryExists(filepath.Join(v.cfg.BaseDir, "venv")) })
 	})
 	t.Run("LoadingSources", func(t *testing.T) {
-		closeWhen(t, func(v *Venv) bool {
-			v.pendingMu.Lock()
-			defer v.pendingMu.Unlock()
-			return v.pendingOp != ""
-		})
+		closeWhen(t, loadingSources)
 	})
 }
 
@@ -1698,7 +1705,7 @@ func TestWorker_ExitsOnEOF(t *testing.T) {
 		t.Fatalf("Call: %v", err)
 	}
 	time.Sleep(200 * time.Millisecond) // let the call begin
-	_ = v.stdin.Close()
+	_ = v.worker.stdin.Close()
 	if err := v.Await(ctx, callID, nil); !errors.Is(err, ErrDied) {
 		t.Errorf("Await = %v, want ErrDied", err)
 	}
@@ -1729,7 +1736,7 @@ func TestNew_DefaultLogger(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer v.Close(context.Background())
-	v.dispatch(&inboundFrame{Type: frameError, ErrorType: "ProtocolError", ErrorMessage: "bad frame"})
+	v.dispatch(nil, &inboundFrame{Type: frameError, ErrorType: "ProtocolError", ErrorMessage: "bad frame"})
 	want := `ERROR pyvenv: worker reported error errorType="ProtocolError" errorMessage="bad frame"`
 	if !strings.Contains(buf.String(), want) {
 		t.Errorf("log = %q, want it to contain %q", buf.String(), want)
@@ -1755,7 +1762,7 @@ def last(args):
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := v.out.push(frame); err != nil {
+	if err := v.worker.out.push(frame); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1955,7 +1962,7 @@ func TestWaitLoop_PriorWorker(t *testing.T) {
 	if err := prior.Start(); err != nil {
 		t.Fatal(err)
 	}
-	v.waitLoop(prior, &workerExit{done: make(chan struct{})}, newFrameQueue(), func() {})
+	v.waitLoop(&worker{cmd: prior, out: newFrameQueue(), exited: make(chan struct{})}, func() {})
 	if !v.Ready() {
 		t.Error("Ready = false after a prior worker exited")
 	}
@@ -2043,7 +2050,7 @@ func TestStart_WaitHonorsCtx(t *testing.T) {
 // TestWorker_ExitsOnEOFWhileLoading asserts the worker exits when its stdin closes while the sources are loading.
 func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
 	hasPython3(t)
-	v, err := New(Config{Sources: []string{"import time\ntime.sleep(60)\n"}})
+	v, err := New(Config{Sources: []string{slowSource}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2052,14 +2059,11 @@ func TestWorker_ExitsOnEOFWhileLoading(t *testing.T) {
 	defer cancel()
 	started := make(chan error, 1)
 	go func() { started <- v.Start(ctx) }()
-	for loading := false; !loading && ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
-		v.pendingMu.Lock()
-		loading = v.pendingOp != ""
-		v.pendingMu.Unlock()
+	for !loadingSources(v) && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
 	}
-	time.Sleep(300 * time.Millisecond) // let the worker begin
 	v.mu.Lock()
-	stdin := v.stdin
+	stdin := v.worker.stdin
 	v.mu.Unlock()
 	_ = stdin.Close()
 	if err := <-started; !errors.Is(err, ErrDied) {
@@ -2080,7 +2084,7 @@ func TestClose_DropsResults(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	v.calls["a"] = &callEntry{funcName: "f", done: make(chan struct{})}
-	v.dispatch(&inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
+	v.dispatch(nil, &inboundFrame{Type: frameCallDone, CallID: "a", OK: true})
 	_ = v.Close(context.Background())
 	if len(v.calls) != 0 {
 		t.Errorf("%d calls left after Close, want none", len(v.calls))

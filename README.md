@@ -114,7 +114,7 @@ one that `multiprocessing` spawns, can't unpickle them.
 | Phase | What happens |
 |---|---|
 | `New` | Validate config; no subprocess yet. |
-| `Start` | Create venv on disk (if absent) via `python3 -m venv`. Run `pip install` if `Requirements` changed since last successful install. Spawn `worker.py` under the venv's Python. Load `Sources` via one `define` frame. Block until the worker emits its initial `ready` frame. |
+| `Start` | Create venv on disk (if absent) via `python3 -m venv`. Run `pip install` if `Requirements` changed since last successful install. Spawn `worker.py` under the venv's Python. Send it the `Sources` in one `define` frame, and block until it has loaded them and replies with its `ready` frame. |
 | `Call` | Marshal `args` to JSON, send a `call` frame, return a `callID`. Does not block on Python execution. |
 | `Await` | Block until the call identified by `callID` completes or ctx expires. On success, unmarshal the result and consume the entry — subsequent Awaits on the same callID return `ErrUnknown`. On ctx expiry, do not consume. |
 | `Poll` | Wait for most of ctx's remaining time, then report. Returns `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, and `(false, nil)` if the call is still running when the window ends, without consuming it. A ctx with no deadline is waited on in full. Use it when a deadline-bounded caller must hand the wait on, such as a workflow task that retries. |
@@ -157,7 +157,7 @@ big-endian unsigned length prefixes each JSON body.
 Go → Python:
 
 ```json
-{"type": "define", "opID": "<id>", "sources": ["<python source>", ...]}
+{"type": "define", "sources": ["<python source>", ...]}
 {"type": "call",   "callID": "<id>", "func": "<name>", "args": <any JSON>}
 {"type": "ping"}
 ```
@@ -165,9 +165,8 @@ Go → Python:
 Python → Go:
 
 ```json
-{"type": "ready"}
-{"type": "op_done",   "opID":   "<id>", "ok": true}
-{"type": "op_done",   "opID":   "<id>", "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
+{"type": "ready",     "ok": true}
+{"type": "ready",     "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
 {"type": "call_done", "callID": "<id>", "ok": true,  "result": <any JSON>}
 {"type": "call_done", "callID": "<id>", "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
 {"type": "pong"}

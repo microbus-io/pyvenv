@@ -76,19 +76,12 @@ The size cost is ~3 KB embedded; negligible.
 `startLock` wraps the entire `Start` method. A concurrent second `Start` blocks until the first
 returns, then observes `stateReady` and returns immediately.
 
-The earlier design used a `readyCh` that was both:
+The channels that signal progress belong to one `worker`, a struct that is made anew for each
+subprocess, and never to the `Venv`. An earlier design kept them on the `Venv` and had to reset them
+for each Start, and a frame or an exit of a prior worker could be taken for one of its replacement.
 
-1. Closed by `dispatch` when the worker emitted its `ready` frame, and
-2. Closed by `Start` when `Start` finished loading sources.
-
-The first close had to come before Define ran (it was what unblocked Define), and the second
-had to come after (to let other waiters know Start was actually finished). Putting both onto
-one channel ended in a double-close panic the first time Start ran successfully.
-
-Two channels would have worked, but a lock is simpler: Start either runs or waits for a
-prior Start to finish, and the channel `workerReadyCh` is left to do exactly one thing —
-signal the worker's `ready` frame. The state field tells callers what happened. No subtle
-channel ownership.
+A `Start` that spawned a worker has one exchange with it: it sends the sources in a `define` frame,
+even when there are none, and waits for the `ready` frame that tells whether they loaded.
 
 The cost: a goroutine calling `Start` while another is mid-`Start` blocks until the first
 finishes. That's the right behavior — there's no useful work for two concurrent Start calls
@@ -112,7 +105,7 @@ The rule is enforced in `waitLoop`: it checks `state != stateReady` before firin
 and that the worker that exited is still the current one, not one that a retry has replaced.
 A subprocess that dies during Start (e.g. ctx timeout before the ready frame arrives) is
 treated as a Start failure, not as an unexpected death. `Start` watches the subprocess's exit
-(`workerExit`) alongside the frames it waits for, so it returns an error that wraps `ErrDied` at
+(`worker.exited`) alongside the frame it waits for, so it returns an error that wraps `ErrDied` at
 once, rather than when its ctx ends. Whichever path runs first — Start
 returning an error, or waitLoop observing the exit — wins; the other path sees a non-Ready
 state and stays quiet.
@@ -229,15 +222,15 @@ The cost: a few file handles per Venv. Trivial.
 
 `Call` is safe from multiple goroutines. The serialization points:
 
-- **`pendingMu`** guards the `pendingCalls` map. Insertion (before write) and deletion
-  (after receive or ctx-done) happen under the lock.
+- **`pendingMu`** guards the `calls` map and the outcome of each entry, which
+  `callEntry.complete` sets once. Insertion (before write) and deletion (when claimed) happen under the lock.
 - **`frameQueue`** holds the frames on their way to one worker, and a single goroutine writes them, so
   frames never interleave on the wire. `Call` must not write to the pipe itself: the worker can't
   read while Python code holds the GIL, so once the pipe is full a write blocks, whatever the
   caller's ctx. The queue is unbounded, as is the executor's queue in Python that it feeds. It is
   closed before the pending calls are failed, by `waitLoop` and by `Close`, so a concurrent `Call`
   either has its entry failed with the others or gets the error from `push`.
-- **`mu`** guards the state field and the subprocess handles (`cmd`, `stdin`, `stdoutRW`,
+- **`mu`** guards the state field and the current `worker` and the rings (`stdoutRW`,
   `stderrRW`).
 
 The Python side serves the parallelism via `ThreadPoolExecutor(max_workers=N)`. Caller-side
@@ -302,12 +295,6 @@ delivered even when ctx has no time left.
   the output pipes, so killing only the direct child would leave `Start` waiting for them past the
   end of its ctx. The flip side is that a Ctrl-C in the terminal doesn't reach them: they stop when
   `Start`'s ctx ends, or run to completion if the Go program is gone.
-
-- **`workerReadyOnce` is reset on each Start.** Without the reset, a Start-after-Died would
-  see the `Do` already fired (from the previous worker's ready frame) and skip the channel
-  close, leaving the new doStart blocked on `waitReady` forever. The reset is safe because
-  the prior worker's dispatch goroutine has exited by the time we re-enter Start (`startLock`
-  ensures sequencing, the dead worker's stdout is closed).
 
 - **`Call` ignores `result` if it's nil.** A caller that doesn't need the return value (e.g.
   a Python function that mutates global state) passes `nil` and avoids the json.Unmarshal.
