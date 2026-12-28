@@ -1988,6 +1988,11 @@ func TestStart_CopiedBaseDir(t *testing.T) {
 	if out, err := exec.Command("cp", "-R", original, copied).CombinedOutput(); err != nil {
 		t.Fatalf("cp: %v: %s", err, out)
 	}
+	// Nor may pip import what happens to be in the current directory
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("pip.py", []byte("raise SystemExit(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	checkProbe(t, copied, 1, wheel)
 }
 

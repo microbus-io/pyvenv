@@ -483,8 +483,8 @@ func (v *Venv) installRequirements(ctx context.Context) error {
 		return err
 	}
 	// Not bin/pip, a script with the absolute path of the venv that it was made in, which in a copy of that venv
-	// is the wrong one
-	if err := v.run(ctx, pythonPath(v.venvDir()), "-m", "pip", "install", "-r", pending); err != nil {
+	// is the wrong one. -I keeps python from importing modules from the current directory.
+	if err := v.run(ctx, pythonPath(v.venvDir()), "-I", "-m", "pip", "install", "-r", pending); err != nil {
 		return err
 	}
 	_ = os.Rename(pending, v.metaPath(requirementsMarker))
