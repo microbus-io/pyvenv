@@ -804,6 +804,12 @@ func (v *Venv) Await(ctx context.Context, callID string, result any) error {
 	case <-entry.done:
 		return v.consume(callID, entry, result)
 	case <-ctx.Done():
+	}
+	// Both can be ready, in which case the result is delivered
+	select {
+	case <-entry.done:
+		return v.consume(callID, entry, result)
+	default:
 		return ctx.Err()
 	}
 }
@@ -886,12 +892,22 @@ func (v *Venv) Poll(ctx context.Context, callID string, result any) (done bool, 
 // goroutine. Use it when the caller is happy to block for the duration of the Python work
 // and does not need to hand the callID across a context boundary (e.g. a workflow task
 // retry, or a separate progress-tracking goroutine).
+//
+// If ctx ends first, the Python function still runs to completion but its result is discarded, since
+// the caller has no callID to claim it with.
 func (v *Venv) CallAndAwait(ctx context.Context, funcName string, args, result any) error {
 	callID, err := v.Call(ctx, funcName, args)
 	if err != nil {
 		return err
 	}
-	return v.Await(ctx, callID, result)
+	err = v.Await(ctx, callID, result)
+	if err != nil {
+		// Unless ctx ended, Await already removed the entry
+		v.pendingMu.Lock()
+		delete(v.calls, callID)
+		v.pendingMu.Unlock()
+	}
+	return err
 }
 
 // consume atomically removes the entry from the calls map and translates its result into an

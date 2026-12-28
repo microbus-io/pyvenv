@@ -113,7 +113,7 @@ def embed(args):
 | `Await` | Block until the call identified by `callID` completes or ctx expires. On success, unmarshal the result and consume the entry — subsequent Awaits on the same callID return `ErrUnknown`. On ctx expiry, do not consume. |
 | `Poll` | Wait for most of ctx's remaining time, then report. Returns `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, and `(false, nil)` if the call is still running when the window ends, without consuming it. A ctx with no deadline is waited on in full. Use it when a deadline-bounded caller must hand the wait on, such as a workflow task that retries. |
 | `Result` | Non-blocking peek. Returns `(false, nil)` while the call is in flight, `(true, nil)` on success with the result populated, `(true, <python error>)` on Python failure, `(false, ErrUnknown)` when the callID is unknown. |
-| `CallAndAwait` | Convenience: `Call` followed by `Await` on the same goroutine. Synchronous shape. |
+| `CallAndAwait` | Convenience: `Call` followed by `Await` on the same goroutine. Synchronous shape. If ctx ends first, the result is discarded. |
 | `Close` | Kill the subprocess, wake parked Awaits and interrupt a `Start` in progress, all with `ErrClosed`. Remove the venv on disk, unless `Config.BaseDir` was set, in which case it is kept for reuse. Idempotent. |
 
 `Start` is safe to call again after `StateDied`. The on-disk venv is reused, `pip install` is skipped if requirements are unchanged, and a fresh worker is spawned.

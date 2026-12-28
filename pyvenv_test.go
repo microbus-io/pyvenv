@@ -1820,3 +1820,26 @@ def die(args): os._exit(1)
 		t.Errorf("interrupted call = %v, want ErrDied", err)
 	}
 }
+
+// TestCallAndAwait_TimeoutForgetsCall asserts a call that CallAndAwait gave up on, whose callID nobody has,
+// leaves no result behind.
+func TestCallAndAwait_TimeoutForgetsCall(t *testing.T) {
+	v := startVenv(t, Config{ResultCacheTTL: -1, Sources: []string{"import time\ndef nap(args): time.sleep(args)\n"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	err := v.CallAndAwait(ctx, "nap", 0.5, nil)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("nap = %v, want DeadlineExceeded", err)
+	}
+	// With one worker thread, this one completes after the first
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := v.CallAndAwait(ctx, "nap", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	v.pendingMu.Lock()
+	defer v.pendingMu.Unlock()
+	if len(v.calls) != 0 {
+		t.Errorf("%d calls left behind, want none", len(v.calls))
+	}
+}
