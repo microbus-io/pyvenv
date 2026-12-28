@@ -114,7 +114,8 @@ func (q *frameQueue) writeTo(w io.Writer) error {
 		if closed {
 			return nil
 		}
-		for _, frame := range frames {
+		for i, frame := range frames {
+			frames[i] = nil // not to hold on to a large one until the whole batch is written
 			if _, err := w.Write(frame); err != nil {
 				return fmt.Errorf("write frame: %w", err)
 			}

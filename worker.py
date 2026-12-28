@@ -65,17 +65,13 @@ def write_frame(obj):
 
 
 def read_frame():
+    # A read returns less than it was asked for only at the end of the stream
     header = _stdin.read(4)
-    if not header or len(header) < 4:
+    if len(header) < 4:
         return None
     (n,) = struct.unpack(">I", header)
-    body = b""
-    while len(body) < n:
-        chunk = _stdin.read(n - len(body))
-        if not chunk:
-            return None
-        body += chunk
-    return body
+    body = _stdin.read(n)
+    return body if len(body) == n else None
 
 
 # The start of a call frame, as the Go side writes it
@@ -103,6 +99,7 @@ def read_loop(frames):
             if body is None:
                 os._exit(0)
             frames.put(decode_frame(body))
+            del body  # not to hold on to a large one while waiting for the next
     except BaseException:
         traceback.print_exc()
         os._exit(1)
@@ -141,35 +138,19 @@ def handle_define(sources):
         write_frame({"type": "ready", "ok": False, **_err_payload(e)})
 
 
-def _run_call(func_name, args):
-    func = GLOBALS.get(func_name)
-    if func is None:
-        raise NameError("function %r not defined" % func_name)
-    return func(args)
-
-
 def fail_call(call_id, e):
-    frame = {"type": "call_done", "callID": call_id, "ok": False}
-    frame.update(_err_payload(e))
-    write_frame(frame)
+    write_frame({"type": "call_done", "callID": call_id, "ok": False, **_err_payload(e)})
 
 
-def handle_call(executor, call_id, func_name, args):
-    def _done(future):
-        try:
-            result = future.result()
-            # The result goes last, so that the Go side knows the callID if it can't decode the result.
-            write_frame({
-                "type": "call_done",
-                "callID": call_id,
-                "ok": True,
-                "result": result,
-            })
-        except BaseException as e:  # including SystemExit, which would end this pool thread
-            fail_call(call_id, e)
-
-    future = executor.submit(_run_call, func_name, args)
-    future.add_done_callback(_done)
+def run_call(call_id, func_name, args):
+    try:
+        func = GLOBALS.get(func_name)
+        if func is None:
+            raise NameError("function %r not defined" % func_name)
+        # The result goes last, so that the Go side knows the callID if it can't decode the result.
+        write_frame({"type": "call_done", "callID": call_id, "ok": True, "result": func(args)})
+    except BaseException as e:  # including SystemExit
+        fail_call(call_id, e)
 
 
 def main():
@@ -191,17 +172,16 @@ def main():
             if t == "define":
                 handle_define(frame.get("sources") or [])
             elif t == "call":
-                handle_call(executor, frame.get("callID"), frame.get("func"), frame.get("args"))
+                executor.submit(run_call, frame.get("callID"), frame.get("func"), frame.get("args"))
             elif t == "bad_call":  # from decode_frame, not from the wire
                 fail_call(frame["callID"], frame["error"])
-            elif t == "ping":
-                write_frame({"type": "pong"})
             else:
                 write_frame({
                     "type": "error",
                     "errorType": "ProtocolError",
                     "errorMessage": "unknown frame type %r" % t,
                 })
+            del frame  # not to hold on to large args while waiting for the next
     except BaseException:
         traceback.print_exc()
         os._exit(1)

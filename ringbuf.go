@@ -37,13 +37,9 @@ type ringWriter struct {
 	active  *os.File
 	other   string
 	written int
-	activeP string
 }
 
 func newRingWriter(dir, base string, capBytes int) (*ringWriter, error) {
-	if capBytes <= 0 {
-		capBytes = 256 * 1024
-	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create ring dir %s: %w", dir, err)
 	}
@@ -57,7 +53,6 @@ func newRingWriter(dir, base string, capBytes int) (*ringWriter, error) {
 		base:     base,
 		capBytes: capBytes,
 		active:   f,
-		activeP:  path,
 	}, nil
 }
 
@@ -90,7 +85,7 @@ func (r *ringWriter) Write(p []byte) (n int, err error) {
 // rotateLocked switches to the other file. If it fails, the fields are unchanged and the next Write tries again.
 func (r *ringWriter) rotateLocked() error {
 	var nextName string
-	if filepath.Base(r.activeP) == r.base+"-a" {
+	if filepath.Base(r.active.Name()) == r.base+"-a" {
 		nextName = r.base + "-b"
 	} else {
 		nextName = r.base + "-a"
@@ -101,8 +96,7 @@ func (r *ringWriter) rotateLocked() error {
 		return err
 	}
 	_ = r.active.Close()
-	r.other = r.activeP
-	r.activeP = nextP
+	r.other = r.active.Name()
 	r.active = f
 	r.written = 0
 	return nil
@@ -120,10 +114,8 @@ func (r *ringWriter) Tail() []byte {
 		}
 	}
 	if r.active != nil {
-		if err := r.active.Sync(); err == nil {
-			if data, err := os.ReadFile(r.activeP); err == nil {
-				active = data
-			}
+		if data, err := os.ReadFile(r.active.Name()); err == nil {
+			active = data
 		}
 	}
 	out := make([]byte, 0, len(older)+len(active))

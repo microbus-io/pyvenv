@@ -159,7 +159,6 @@ Go → Python:
 ```json
 {"type": "define", "sources": ["<python source>", ...]}
 {"type": "call",   "callID": "<id>", "func": "<name>", "args": <any JSON>}
-{"type": "ping"}
 ```
 
 Python → Go:
@@ -169,7 +168,6 @@ Python → Go:
 {"type": "ready",     "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
 {"type": "call_done", "callID": "<id>", "ok": true,  "result": <any JSON>}
 {"type": "call_done", "callID": "<id>", "ok": false, "errorType": "...", "errorMessage": "...", "traceback": "..."}
-{"type": "pong"}
 ```
 
 Frames are exchanged over `worker.py`'s stdin/stdout. Output that Python code writes to stdout or stderr is kept apart from the frames and captured into per-stream ring buffers accessible via `TailStdOut` and `TailStdErr`. Python code that reads stdin sees end-of-file.
