@@ -20,6 +20,10 @@ package pyvenv
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -59,5 +63,47 @@ func TestCall_WorkerNotReading(t *testing.T) {
 	var out int
 	if err := v.Await(ctx, callID, &out); err != nil || out != size {
 		t.Errorf("Await = %d, %v, want %d", out, err, size)
+	}
+}
+
+// TestStart_CtxEndsSubprocesses asserts the end of ctx stops the subprocesses of the venv creation too,
+// rather than leaving Start to wait for them.
+func TestStart_CtxEndsSubprocesses(t *testing.T) {
+	dir := t.TempDir()
+	pidPath := filepath.Join(dir, "pid")
+	interp := filepath.Join(dir, "python-slow")
+	script := "#!/bin/sh\nsleep 30 &\necho $! > " + pidPath + "\nwait\n"
+	if err := os.WriteFile(interp, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(Config{PythonInterpreter: interp})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	began := time.Now()
+	err = v.Start(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Start = %v, want DeadlineExceeded", err)
+	}
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("Start took %v with a ctx of 1s", took)
+	}
+	pidText, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidText)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("subprocess %d is still running", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

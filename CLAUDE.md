@@ -277,6 +277,11 @@ delivered even when ctx has no time left.
   interrupted creation rather than a finished one so that a venv that was built by other means,
   such as in a container image, is used as is and never cleared.
 
+- **venv creation and pip run in a process group of their own.** Both start subprocesses, which hold
+  the output pipes, so killing only the direct child would leave `Start` waiting for them past the
+  end of its ctx. The flip side is that a Ctrl-C in the terminal doesn't reach them: they stop when
+  `Start`'s ctx ends, or run to completion if the Go program is gone.
+
 - **`workerReadyOnce` is reset on each Start.** Without the reset, a Start-after-Died would
   see the `Do` already fired (from the previous worker's ready frame) and skip the channel
   close, leaving the new doStart blocked on `waitReady` forever. The reset is safe because

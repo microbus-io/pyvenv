@@ -355,10 +355,7 @@ func (v *Venv) doStart(ctx context.Context) error {
 		if err := os.Remove(requirementsPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("create venv: %w", err)
 		}
-		cmd := exec.CommandContext(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", venvDir)
-		cmd.Stdout = v.stdoutRW
-		cmd.Stderr = v.stderrRW
-		if err := cmd.Run(); err != nil {
+		if err := v.run(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", venvDir); err != nil {
 			return fmt.Errorf("create venv: %w", err)
 		}
 		if err := os.Remove(creatingPath); err != nil {
@@ -375,10 +372,7 @@ func (v *Venv) doStart(ctx context.Context) error {
 			// An install that fails can leave the venv changed, so the marker no longer describes it
 			_ = os.Remove(requirementsPath)
 			args := append([]string{"install"}, v.cfg.Requirements...)
-			cmd := exec.CommandContext(ctx, pipPath(venvDir), args...)
-			cmd.Stdout = v.stdoutRW
-			cmd.Stderr = v.stderrRW
-			if err := cmd.Run(); err != nil {
+			if err := v.run(ctx, pipPath(venvDir), args...); err != nil {
 				return fmt.Errorf("pip install: %w", err)
 			}
 			_ = os.WriteFile(requirementsPath, []byte(want), 0o644)
@@ -496,6 +490,25 @@ func (v *Venv) doStart(ctx context.Context) error {
 	v.mu.Unlock()
 	v.fireLiveness(StateReady, nil)
 	return nil
+}
+
+// run runs a command to completion with its output going to the rings. When ctx ends, the command is killed
+// along with its subprocesses, such as the compilers of a pip build, and the error wraps ctx.Err().
+func (v *Venv) run(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout = v.stdoutRW
+	cmd.Stderr = v.stderrRW
+	killGroupOnCancel(cmd)
+	// Bounds the wait for a subprocess that escaped the group and still holds the output pipes
+	cmd.WaitDelay = 2 * time.Second
+	err := cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("%w: %v", ctx.Err(), err)
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil // the command itself succeeded
+	}
+	return err
 }
 
 // readLoop dispatches incoming frames until the worker's stdout closes.
