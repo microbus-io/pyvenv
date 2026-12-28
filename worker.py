@@ -201,17 +201,24 @@ def run_call(call_id, func_name, args):
                 os._exit(1)
 
 
+def restore_signals():
+    # A child that Python code forks is to heed the signals that the worker doesn't
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-workers", type=int, default=1)
     opts = parser.parse_args()
 
-    # A Ctrl-C in the terminal reaches every process of the Go program's group. Whether to stop on it is up to
-    # the Go program, which may want to finish its calls first; the worker exits when its frames end.
+    # A Ctrl-C in the terminal reaches every process of the Go program's group, and a supervisor such as systemd may
+    # send SIGTERM to every process of a service. Whether to stop on them is up to the Go program, which may want to
+    # finish its calls first; the worker exits when its frames end.
     # Not SIG_IGN, which the subprocesses of Python code would inherit.
-    signal.signal(signal.SIGINT, lambda signum, frame: None)
-    # Nor should a child that Python code forks ignore it
-    os.register_at_fork(after_in_child=lambda: signal.signal(signal.SIGINT, signal.default_int_handler))
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda signum, frame: None)
+    os.register_at_fork(after_in_child=restore_signals)
     global _pid
     _pid = os.getpid()
     sys.stdout.reconfigure(line_buffering=True)

@@ -102,18 +102,27 @@ func TestStart_CtxEndsSubprocesses(t *testing.T) {
 	}
 }
 
-// TestCall_AfterInterrupt asserts the worker outlives a SIGINT, which a Ctrl-C in the terminal sends to it
-// as well as to the Go program.
-func TestCall_AfterInterrupt(t *testing.T) {
+// TestCall_AfterSignal asserts the worker outlives the signals that ask the Go program to stop, which reach it too:
+// SIGINT from a Ctrl-C in the terminal, and SIGTERM from a supervisor that signals every process of a service.
+func TestCall_AfterSignal(t *testing.T) {
 	v := startVenv(t, Config{Sources: []string{"import time\ndef nap(args):\n    time.sleep(1)\n    return 1\n"}})
-	if err := v.worker.cmd.Process.Signal(syscall.SIGINT); err != nil {
+	ctx := testCtx(t, 10*time.Second)
+	callID, err := v.Call(ctx, "nap", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := testCtx(t, 10*time.Second)
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		if err := v.worker.cmd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.Await(ctx, callID, nil); err != nil {
+		t.Errorf("call in progress: %v", err)
+	}
 	if err := v.CallAndAwait(ctx, "nap", nil, nil); err != nil {
-		t.Errorf("call after SIGINT: %v", err)
+		t.Errorf("next call: %v", err)
 	}
 	if !v.Ready() {
-		t.Error("Ready = false after SIGINT")
+		t.Error("Ready = false after the signals")
 	}
 }

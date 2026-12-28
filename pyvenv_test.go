@@ -1977,18 +1977,20 @@ def fork(args):
 	}
 }
 
-// TestCall_InterruptSubprocess asserts a subprocess of Python code can be stopped with SIGINT, although the worker
-// itself doesn't heed it.
-func TestCall_InterruptSubprocess(t *testing.T) {
-	v := startVenv(t, Config{Sources: []string{`import signal, subprocess
-def interrupt(args):
-    p = subprocess.Popen(["sleep", "20"])
-    p.send_signal(signal.SIGINT)
-    return p.wait(5)
+// TestCall_SignalSubprocess asserts a subprocess of Python code can be stopped with SIGINT and SIGTERM, although the
+// worker itself doesn't heed them.
+func TestCall_SignalSubprocess(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import subprocess
+def stop(signum):
+    p = subprocess.Popen(["sleep", "3"])
+    p.send_signal(signum)
+    return p.wait()
 `}})
-	var status int
-	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "interrupt", nil, &status); err != nil || status != -2 {
-		t.Errorf("interrupt = %d, %v, want -2", status, err)
+	for signum, want := range map[int]int{2: -2, 15: -15} {
+		var status int
+		if err := v.CallAndAwait(testCtx(t, 10*time.Second), "stop", signum, &status); err != nil || status != want {
+			t.Errorf("signal %d = %d, %v, want %d", signum, status, err, want)
+		}
 	}
 }
 
@@ -2035,10 +2037,10 @@ def statuses(args): return [raised, loaded]
 	}
 }
 
-// TestCall_InterruptFork asserts a child that Python code forks heeds SIGINT, as any Python process does.
-func TestCall_InterruptFork(t *testing.T) {
-	v := startVenv(t, Config{Sources: []string{`import os, signal, time
-def interrupt(args):
+// TestCall_SignalFork asserts a child that Python code forks heeds SIGINT and SIGTERM, as any Python process does.
+func TestCall_SignalFork(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import os, time
+def stop(signum):
     r, w = os.pipe()
     pid = os.fork()
     if pid == 0:
@@ -2046,12 +2048,14 @@ def interrupt(args):
         time.sleep(3)
         os._exit(42)
     os.read(r, 1)
-    os.kill(pid, signal.SIGINT)
+    os.kill(pid, signum)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 `}})
-	var status int
-	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "interrupt", nil, &status); err != nil || status != 1 {
-		t.Errorf("interrupt = %d, %v, want 1", status, err)
+	for signum, want := range map[int]int{2: 1, 15: -15} { // SIGINT raises KeyboardInterrupt
+		var status int
+		if err := v.CallAndAwait(testCtx(t, 10*time.Second), "stop", signum, &status); err != nil || status != want {
+			t.Errorf("signal %d = %d, %v, want %d", signum, status, err, want)
+		}
 	}
 }
 

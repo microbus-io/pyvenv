@@ -122,6 +122,9 @@ one that `multiprocessing` spawns, can't unpickle them.
 | `CallAndAwait` | Convenience: `Call` followed by `Await` on the same goroutine. Synchronous shape. If ctx ends first, the result is discarded. |
 | `Close` | Kill the subprocess, wake parked Awaits and interrupt a `Start` in progress, all with `ErrClosed`. Drop unclaimed results. Subprocesses that Python code started are not killed. Remove the venv on disk. Idempotent. |
 
+The worker ignores SIGINT and SIGTERM, so that a Go program that receives them can finish its calls in progress before
+it calls `Close`.
+
 `Start` is safe to call again after `StateDied` or an error. It skips the steps that already succeeded, so the venv and its packages are reused, and spawns a fresh worker.
 
 ## Liveness

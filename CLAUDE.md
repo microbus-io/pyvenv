@@ -322,6 +322,10 @@ delivered even when ctx has no time left.
   until it returns. Nothing in portable Python gets around that: it takes a C signal handler or
   Linux's `PR_SET_PDEATHSIG`, which fires when the parent's *thread* exits and so misfires under Go.
 
+- **The worker doesn't heed SIGINT or SIGTERM.** Both can reach it along with the Go program, from a
+  Ctrl-C in the terminal or from a supervisor that signals a whole service, and a graceful shutdown
+  needs the worker to finish its calls. `Close` uses SIGKILL. To stop a worker by hand, do the same.
+
 - **`Start` does not pre-warm the worker for tests.** Each test that spins up a `Venv` pays
   the full bootstrap cost (`python3 -m venv` is ~1s on a fast Mac, slower on Linux). Tests
   that don't need a real venv use the unit-test entry points (`TestNew_*`, `TestCall_NotReady`,
