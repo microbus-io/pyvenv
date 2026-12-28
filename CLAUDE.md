@@ -141,6 +141,9 @@ identical-on-the-byte-for-byte basis to "what we'd hand pip," and it's debuggabl
 Hash would also obscure the diagnostic: an operator looking at the marker can read the
 package list directly.
 
+The text doesn't tell whether a file that a `-r` or `-c` line names has changed, or the value of a
+`${VAR}`, so with either of those pip runs on each Start. When nothing changed it has nothing to do.
+
 ### State machine, minus the state-op error sticky state
 
 The states are `init` → `starting` → `ready`, with `died` as the async failure transition and

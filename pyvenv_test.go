@@ -1990,3 +1990,21 @@ func TestStart_CopiedBaseDir(t *testing.T) {
 	}
 	checkProbe(t, copied, 1, wheel)
 }
+
+// TestStart_IndirectRequirements asserts a change in what the requirements refer to is installed, although their
+// text is the same.
+func TestStart_IndirectRequirements(t *testing.T) {
+	wheel1, wheel2 := probeWheel(t, 1), probeWheel(t, 2)
+	dir := t.TempDir()
+	included := filepath.Join(t.TempDir(), "included.txt")
+	for i, wheel := range []string{wheel1, wheel2} {
+		if err := os.WriteFile(included, []byte(wheel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		checkProbe(t, dir, i+1, "-r "+included)
+	}
+	for i, wheel := range []string{wheel1, wheel2} {
+		t.Setenv("PYVENV_PROBE_WHEEL", wheel)
+		checkProbe(t, dir, i+1, "${PYVENV_PROBE_WHEEL}")
+	}
+}

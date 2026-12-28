@@ -73,6 +73,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,6 +143,14 @@ type Config struct {
 	// them from such a file, so comments, options that a file may have and ${VAR} references
 	// work, but options of the command line alone, such as --upgrade, do not. A relative path
 	// in a -r or -c line is relative to <BaseDir>/meta.
+	//
+	// The install is skipped if the entries are the same as those last installed in BaseDir,
+	// unless they have a -r or -c line or a ${VAR} reference, whose targets can change. Then
+	// pip runs on each Start. A change in the files of a local path is not noticed.
+	//
+	// The entries are saved in BaseDir, readable by other users if BaseDir is. Keep
+	// credentials out of them with ${VAR}. Even so, pip may print a URL with the credentials
+	// in it, and what it prints is in TailStdOut, TailStdErr and the files behind them.
 	Requirements []string
 
 	// MaxWorkers is the size of the Python ThreadPoolExecutor that serves concurrent
@@ -437,14 +446,19 @@ func (v *Venv) ensureVenv(ctx context.Context) error {
 	return os.Remove(v.metaPath(creatingMarker))
 }
 
-// installRequirements runs pip install if the requirements changed since the last successful install.
+// indirectRequirement matches requirements that depend on something other than their own text: another file, or
+// an environment variable.
+var indirectRequirement = regexp.MustCompile(`(?m)^\s*(-r|-c|--requirement|--constraint)|\$\{`)
+
+// installRequirements runs pip install if the requirements changed since the last successful install, or if
+// their text alone can't tell.
 func (v *Venv) installRequirements(ctx context.Context) error {
 	if len(v.cfg.Requirements) == 0 {
 		return nil
 	}
 	want := strings.Join(v.cfg.Requirements, "\n")
 	got, _ := os.ReadFile(v.metaPath(requirementsMarker))
-	if string(got) == want {
+	if string(got) == want && !indirectRequirement.MatchString(want) {
 		return nil
 	}
 	// Only their number, since a requirement can be a URL with credentials in it
