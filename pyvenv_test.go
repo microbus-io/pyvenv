@@ -2117,3 +2117,38 @@ def object_(args): return object()
 		}
 	}
 }
+
+// TestCall_Fork asserts a child that Python code forks can't respond to the call of its parent.
+func TestCall_Fork(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import os, sys
+def fork(args):
+    pid = os.fork()
+    if pid == 0:
+        if args == "return": return "child"
+        if args == "raise": raise ValueError("child")
+        sys.exit(3)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+`}})
+	ctx := testCtx(t, 10*time.Second)
+	for how, want := range map[string]int{"return": 0, "raise": 1, "exit": 3} {
+		var status int
+		if err := v.CallAndAwait(ctx, "fork", how, &status); err != nil || status != want {
+			t.Errorf("fork and %s = %d, %v, want %d", how, status, err, want)
+		}
+	}
+}
+
+// TestCall_InterruptSubprocess asserts a subprocess of Python code can be stopped with SIGINT, although the worker
+// itself doesn't heed it.
+func TestCall_InterruptSubprocess(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import signal, subprocess
+def interrupt(args):
+    p = subprocess.Popen(["sleep", "20"])
+    p.send_signal(signal.SIGINT)
+    return p.wait(5)
+`}})
+	var status int
+	if err := v.CallAndAwait(testCtx(t, 10*time.Second), "interrupt", nil, &status); err != nil || status != -2 {
+		t.Errorf("interrupt = %d, %v, want -2", status, err)
+	}
+}

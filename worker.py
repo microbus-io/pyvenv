@@ -155,14 +155,33 @@ def fail_call(call_id, e):
     write_frame({"type": "call_done", "callID": call_id, "ok": False, **_err_payload(e)})
 
 
+_pid = None  # of the worker, which tells it from a child that Python code forks
+
+
+def exit_fork(e=None):
+    # A forked child that returns or raises gets here with a copy of its parent's call, which is not its to respond to
+    status = 0
+    if isinstance(e, SystemExit):
+        status = e.code if isinstance(e.code, int) else int(e.code is not None)
+    elif e is not None:
+        traceback.print_exc()
+        status = 1
+    os._exit(status & 0xFF)
+
+
 def run_call(call_id, func_name, args):
     try:
         func = GLOBALS.get(func_name)
         if func is None:
             raise NameError("function %r not defined" % func_name)
+        result = func(args)
+        if os.getpid() != _pid:
+            exit_fork()
         # The result goes last, so that the Go side knows the callID if it can't decode the result.
-        write_frame({"type": "call_done", "callID": call_id, "ok": True, "result": func(args)})
+        write_frame({"type": "call_done", "callID": call_id, "ok": True, "result": result})
     except BaseException as e:  # including SystemExit
+        if os.getpid() != _pid:
+            exit_fork(e)
         try:
             fail_call(call_id, e)
         except BaseException:
@@ -180,7 +199,10 @@ def main():
 
     # A Ctrl-C in the terminal reaches every process of the Go program's group. Whether to stop on it is up to
     # the Go program, which may want to finish its calls first; the worker exits when its frames end.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # Not SIG_IGN, which the subprocesses of Python code would inherit.
+    signal.signal(signal.SIGINT, lambda signum, frame: None)
+    global _pid
+    _pid = os.getpid()
     sys.stdout.reconfigure(line_buffering=True)
     open_frames()
 
