@@ -107,7 +107,8 @@ and `StateDied` (when the subprocess exits without a `Close`). It does **not** f
   synchronously; no value in re-delivering it via callback.
 - `Close` terminates the subprocess. The caller initiated it; no surprise to report.
 
-The rule is enforced in `waitLoop`: it checks `state != stateReady` before firing `StateDied`.
+The rule is enforced in `waitLoop`: it checks `state != stateReady` before firing `StateDied`,
+and that the worker that exited is still the current one, not one that a retry has replaced.
 A subprocess that dies during Start (e.g. ctx timeout before the ready frame arrives) is
 treated as a Start failure, not as an unexpected death. `Start` watches the subprocess's exit
 (`workerExit`) alongside the frames it waits for, so it returns an error that wraps `ErrDied` at

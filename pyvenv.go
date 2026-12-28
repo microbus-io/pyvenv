@@ -576,7 +576,8 @@ func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain 
 	// Closed before the pending calls are failed below, so that a Call either is among them or gets an error.
 	out.close(diedErr)
 	v.mu.Lock()
-	if v.state != stateReady {
+	// A failed Start returns once exit.done is closed, so a retry can have replaced this worker by now
+	if v.state != stateReady || v.exit != exit {
 		v.mu.Unlock()
 		return
 	}

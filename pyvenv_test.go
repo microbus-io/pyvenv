@@ -1945,3 +1945,22 @@ func TestLivenessCallback_Restart(t *testing.T) {
 		}
 	}
 }
+
+// TestWaitLoop_PriorWorker asserts the late end of the waitLoop of a prior worker, which a failed Start left
+// behind, leaves the worker that replaced it alone.
+func TestWaitLoop_PriorWorker(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{"def ok(args): return 7\n"}})
+	prior := exec.Command("true")
+	if err := prior.Start(); err != nil {
+		t.Fatal(err)
+	}
+	v.waitLoop(prior, &workerExit{done: make(chan struct{})}, newFrameQueue(), func() {})
+	if !v.Ready() {
+		t.Error("Ready = false after a prior worker exited")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := v.CallAndAwait(ctx, "ok", nil, nil); err != nil {
+		t.Errorf("ok = %v, want nil", err)
+	}
+}
