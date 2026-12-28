@@ -267,10 +267,11 @@ delivered even when ctx has no time left.
   caller set.
 
 - **`venv` binary existence check skips bootstrap.** Start checks `BaseDir/venv/bin/python`
-  and skips `python3 -m venv` if it exists. A partially-created venv (interrupted bootstrap)
-  with a missing python binary will re-bootstrap; an interrupted-after-pip venv will skip
-  bootstrap, re-run pip (because the requirements marker is stale), and re-spawn the worker.
-  Mostly correct; pathological cases require a manual `rm -rf BaseDir`.
+  and skips `python3 -m venv` if it exists. That binary appears before pip does, so its presence
+  doesn't prove that the venv is complete: `BaseDir/meta/.creating` exists while the venv is being
+  created, and a Start that finds it creates the venv again with `--clear`. The marker flags an
+  interrupted creation rather than a finished one so that a venv that was built by other means,
+  such as in a container image, is used as is and never cleared.
 
 - **`workerReadyOnce` is reset on each Start.** Without the reset, a Start-after-Died would
   see the `Do` already fired (from the previous worker's ready frame) and skip the channel

@@ -1493,3 +1493,41 @@ def ok(args): return 7
 		}
 	}
 }
+
+// TestStart_InterruptedBootstrap asserts a Start whose ctx ends while the venv is being created, after its
+// python binary is in place but before pip is, does not break the next Start.
+func TestStart_InterruptedBootstrap(t *testing.T) {
+	hasPython3(t)
+	interp := filepath.Join(t.TempDir(), "python-slow")
+	script := `#!/bin/sh
+for dir; do :; done
+mkdir -p "$dir/bin"
+ln -s "$(command -v python3)" "$dir/bin/python"
+exec sleep 30
+`
+	if err := os.WriteFile(interp, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(Config{PythonInterpreter: interp})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	err = v.Start(ctx)
+	cancel()
+	venvDir := filepath.Join(v.cfg.BaseDir, "venv")
+	if err == nil || !venvBinaryExists(venvDir) {
+		t.Fatalf("Start = %v, want it interrupted once the python binary exists", err)
+	}
+
+	v.cfg.PythonInterpreter = "python3"
+	ctx, cancel = context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start after an interrupted one: %v", err)
+	}
+	if _, err := os.Stat(pipPath(venvDir)); err != nil {
+		t.Errorf("pip after the second Start: %v", err)
+	}
+}

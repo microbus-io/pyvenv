@@ -340,13 +340,23 @@ func (v *Venv) doStart(ctx context.Context) error {
 	}
 	v.mu.Unlock()
 
-	// Bootstrap the venv if needed.
-	if !venvBinaryExists(venvDir) {
+	// Bootstrap the venv if needed. The marker is there only while the venv is being created, so finding it
+	// means that an earlier creation was interrupted, which can leave a python binary with no pip.
+	creatingPath := filepath.Join(metaDir, ".creating")
+	_, err := os.Stat(creatingPath)
+	interrupted := err == nil
+	if interrupted || !venvBinaryExists(venvDir) {
 		v.logInfo(ctx, "creating venv", "dir", venvDir)
-		cmd := exec.CommandContext(ctx, v.cfg.PythonInterpreter, "-m", "venv", venvDir)
+		if err := os.WriteFile(creatingPath, nil, 0o644); err != nil {
+			return fmt.Errorf("create venv: %w", err)
+		}
+		cmd := exec.CommandContext(ctx, v.cfg.PythonInterpreter, "-m", "venv", "--clear", venvDir)
 		cmd.Stdout = v.stdoutRW
 		cmd.Stderr = v.stderrRW
 		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("create venv: %w", err)
+		}
+		if err := os.Remove(creatingPath); err != nil {
 			return fmt.Errorf("create venv: %w", err)
 		}
 	}
