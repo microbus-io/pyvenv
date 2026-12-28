@@ -69,6 +69,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -257,6 +258,9 @@ func New(cfg Config) (*Venv, error) {
 	}
 	if cfg.OutputBufferKB <= 0 {
 		cfg.OutputBufferKB = 256
+	}
+	if cfg.OutputBufferKB > math.MaxInt/1024 {
+		return nil, fmt.Errorf("OutputBufferKB %d is too large", cfg.OutputBufferKB)
 	}
 	if cfg.ResultCacheTTL == 0 {
 		cfg.ResultCacheTTL = 15 * time.Minute

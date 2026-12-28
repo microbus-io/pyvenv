@@ -1856,3 +1856,15 @@ func TestStart_AfterClose(t *testing.T) {
 		}
 	}
 }
+
+// TestNew_OutputBufferTooLarge asserts New refuses an OutputBufferKB whose size in bytes overflows an int.
+func TestNew_OutputBufferTooLarge(t *testing.T) {
+	newVenv(t, Config{OutputBufferKB: math.MaxInt / 1024})
+	for _, kb := range []int{math.MaxInt/1024 + 1, math.MaxInt} {
+		v, err := New(Config{OutputBufferKB: kb})
+		if err == nil {
+			_ = v.Close(context.Background())
+			t.Errorf("New with OutputBufferKB %d succeeded, want an error", kb)
+		}
+	}
+}
