@@ -590,8 +590,8 @@ func TestLivenessCallback_Died(t *testing.T) {
 	var (
 		mu    sync.Mutex
 		seen  []State
-		ready = make(chan struct{})
-		died  = make(chan struct{})
+		ready = make(chan struct{}, 1)
+		died  = make(chan struct{}, 1)
 	)
 	v, err := New(Config{
 		Sources: []string{`def noop(args): return None
