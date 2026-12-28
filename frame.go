@@ -28,6 +28,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -204,7 +205,7 @@ func rewriteFloats(value jsontext.Value) (jsontext.Value, error) {
 		}
 		if tok.Kind() == '0' {
 			raw := tok.String()
-			if bytes.ContainsAny([]byte(raw), ".eE") {
+			if strings.ContainsAny(raw, ".eE") {
 				f, err := strconv.ParseFloat(raw, 64)
 				if err == nil && f == math.Trunc(f) && math.Abs(f) < 1<<64 {
 					// All the digits: the shortest form that Float writes ends in zeros beyond 2^53, which

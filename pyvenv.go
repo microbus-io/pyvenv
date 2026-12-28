@@ -202,8 +202,7 @@ type Venv struct {
 	pendingOp   string
 	pendingOpCh chan opResult
 
-	// stopCleanup is closed by Close to terminate the TTL-eviction goroutine. nil before Start.
-	stopCleanup chan struct{}
+	cleanupOnce sync.Once // starts cleanupLoop on the first Start
 
 	// livenessQueue holds the transitions that the LivenessCallback is yet to return from.
 	livenessMu    sync.Mutex
@@ -211,7 +210,7 @@ type Venv struct {
 
 	closed atomic.Bool
 
-	// closing is canceled by Close, to interrupt a Start in progress.
+	// closing is canceled by Close, to interrupt a Start in progress and to end cleanupLoop.
 	closing       context.Context
 	cancelClosing context.CancelFunc
 	closeDone     chan struct{} // closed when Close is done
@@ -228,19 +227,9 @@ const (
 )
 
 type callResult struct {
-	ok      bool
-	result  jsontext.Value
-	errMsg  string
-	errType string
-
-	// resultErr is set when the worker's result is not valid JSON, such as one with invalid UTF-8,
-	// or is nested too deeply to decode.
-	resultErr error
-
-	// sentinelErr, if non-nil, is the exact error to return to the Await/Result caller. Set
-	// when the Venv tears down callers' entries on Close or Died so the caller can errors.Is
-	// against ErrClosed / ErrDied.
-	sentinelErr error
+	err      error          // fails the call: the exception that Python raised, or ErrDied
+	value    jsontext.Value // as the worker wrote it
+	valueErr error          // set when value could not be decoded; matters only to a caller that wants the value
 }
 
 // callEntry tracks one in-flight or completed Call. done is closed when result has been
@@ -259,6 +248,19 @@ type callEntry struct {
 type workerExit struct {
 	done chan struct{}
 	err  error
+}
+
+// complete records the outcome of the call and wakes its waiters. The first outcome stands: a frame can still be
+// read after the worker's death has failed the call. The caller holds pendingMu.
+func (e *callEntry) complete(res callResult) {
+	select {
+	case <-e.done:
+		return
+	default:
+	}
+	e.result = res
+	e.completedAt = time.Now()
+	close(e.done)
 }
 
 type opResult struct {
@@ -312,20 +314,22 @@ func New(cfg Config) (*Venv, error) {
 // venv is reused, pip install is skipped if the install marker is current, and a fresh worker
 // is spawned.
 func (v *Venv) Start(ctx context.Context) error {
-	// Serialize Start: a second concurrent Start blocks until the first finishes, then
-	// observes the resulting state and returns immediately if Ready.
-	if v.closed.Load() {
-		return ErrClosed
+	err := v.start(ctx)
+	if err != nil && v.closed.Load() {
+		return ErrClosed // whatever else went wrong
 	}
+	return err
+}
+
+func (v *Venv) start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Serialize Start: a second concurrent Start blocks until the first finishes, then
+	// observes the resulting state and returns immediately if Ready.
 	select {
 	case v.startLock <- struct{}{}:
 	case <-ctx.Done():
-		if v.closed.Load() {
-			return ErrClosed
-		}
 		return ctx.Err()
 	case <-v.closing.Done():
 		return ErrClosed
@@ -355,9 +359,6 @@ func (v *Venv) Start(ctx context.Context) error {
 		v.mu.Lock()
 		v.state = stateInit
 		v.mu.Unlock()
-		if v.closed.Load() {
-			return ErrClosed
-		}
 	}
 	return err
 }
@@ -479,13 +480,9 @@ func (v *Venv) doStart(ctx context.Context) error {
 	stderrRW := v.stderrRW
 	v.mu.Unlock()
 
-	// Start the TTL-eviction goroutine if eviction is enabled and one isn't already running.
-	v.mu.Lock()
-	if v.stopCleanup == nil && v.cfg.ResultCacheTTL > 0 {
-		v.stopCleanup = make(chan struct{})
-		go v.cleanupLoop(v.stopCleanup, v.cfg.ResultCacheTTL)
+	if v.cfg.ResultCacheTTL > 0 {
+		v.cleanupOnce.Do(func() { go v.cleanupLoop(v.cfg.ResultCacheTTL) })
 	}
-	v.mu.Unlock()
 
 	// Forward Python's printed output and stderr to the rings. The goroutines use captured writers
 	// because Close clears the fields.
@@ -604,34 +601,13 @@ func (v *Venv) waitLoop(cmd *exec.Cmd, exit *workerExit, out *frameQueue, drain 
 	}
 	v.state = stateDied
 
-	// The lock is held until the calls are marked, so that a Start that retries can't have calls of the new
-	// worker among them.
-	//
-	// Mark all pending calls as died. Entries remain in the map so a waiter still parked on
-	// Await sees ErrDied via the consume path; a TTL pass eventually reaps any that no one
-	// Awaits.
+	// The lock is held until the calls are failed, so that a Start that retries can't have calls of the new
+	// worker among them. They stay in the map for their callers to find out.
 	v.pendingMu.Lock()
 	for _, entry := range v.calls {
-		select {
-		case <-entry.done:
-			// already terminal; leave the prior result in place
-		default:
-			entry.result = callResult{sentinelErr: diedErr}
-			entry.completedAt = time.Now()
-			close(entry.done)
-		}
+		entry.complete(callResult{err: diedErr})
 	}
-	opCh := v.pendingOpCh
-	v.pendingOp = ""
-	v.pendingOpCh = nil
 	v.pendingMu.Unlock()
-	if opCh != nil {
-		select {
-		case opCh <- opResult{ok: false, errMsg: ErrDied.Error()}:
-		default:
-		}
-		close(opCh)
-	}
 	v.fireLiveness(StateDied, diedErr)
 	v.mu.Unlock()
 }
@@ -659,13 +635,7 @@ func (v *Venv) dispatch(frame *inboundFrame) {
 	case frameOpDone:
 		v.completeOp(frame.OpID, opResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType})
 	case frameCallDone:
-		res := callResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType}
-		if frame.decodeErr != nil {
-			res.resultErr = frame.decodeErr
-		} else if frame.OK {
-			res.result, res.resultErr = normalizeFloats(frame.Result)
-		}
-		v.completeCall(frame.CallID, res)
+		v.completeCall(frame)
 	case frameError:
 		v.logError(context.Background(), "worker reported error",
 			"errorType", frame.ErrorType, "errorMessage", frame.ErrorMessage)
@@ -796,9 +766,7 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 
 	err = out.push(frame)
 	if err != nil {
-		v.pendingMu.Lock()
-		delete(v.calls, callID)
-		v.pendingMu.Unlock()
+		v.forget(callID)
 		return "", err
 	}
 	return callID, nil
@@ -816,25 +784,54 @@ func (v *Venv) Call(ctx context.Context, funcName string, args any) (callID stri
 //
 // Pass result = nil when the caller does not care about the unmarshaled value.
 func (v *Venv) Await(ctx context.Context, callID string, result any) error {
-	v.pendingMu.Lock()
-	entry, ok := v.calls[callID]
-	v.pendingMu.Unlock()
-	if !ok {
-		return v.unknownErr()
-	}
+	_, err := v.wait(ctx, nil, callID, result)
+	return err
+}
 
+// wait blocks until the call completes, window delivers, or ctx ends. If the call completed, it consumes the
+// result, even if another of these happened as well. Otherwise it returns false and ctx.Err(), which is nil if
+// it was the window that ended.
+func (v *Venv) wait(ctx context.Context, window <-chan time.Time, callID string, result any) (done bool, err error) {
+	entry, err := v.lookup(callID)
+	if err != nil {
+		return false, err
+	}
 	select {
 	case <-entry.done:
-		return v.consume(callID, entry, result)
+	case <-window:
 	case <-ctx.Done():
 	}
-	// Both can be ready, in which case the result is delivered
 	select {
 	case <-entry.done:
-		return v.consume(callID, entry, result)
+		return true, v.consume(callID, entry, result)
 	default:
-		return ctx.Err()
+		return false, ctx.Err()
 	}
+}
+
+// lookup returns the entry of a call. Without one, the error is [ErrClosed] after Close, which drops them
+// all, and [ErrUnknown] otherwise.
+func (v *Venv) lookup(callID string) (*callEntry, error) {
+	v.pendingMu.Lock()
+	defer v.pendingMu.Unlock()
+	entry, ok := v.calls[callID]
+	if !ok {
+		return nil, v.unknownErr()
+	}
+	return entry, nil
+}
+
+func (v *Venv) unknownErr() error {
+	if v.closed.Load() {
+		return ErrClosed
+	}
+	return ErrUnknown
+}
+
+func (v *Venv) forget(callID string) {
+	v.pendingMu.Lock()
+	defer v.pendingMu.Unlock()
+	delete(v.calls, callID)
 }
 
 // Result is the non-blocking sibling of [Venv.Await]. If a terminal result is available it is
@@ -845,13 +842,10 @@ func (v *Venv) Await(ctx context.Context, callID string, result any) error {
 // As with Await, a successful delivery (ready=true) consumes the entry; subsequent Result or
 // Await on the same callID returns [ErrUnknown].
 func (v *Venv) Result(ctx context.Context, callID string, result any) (ready bool, err error) {
-	v.pendingMu.Lock()
-	entry, ok := v.calls[callID]
-	v.pendingMu.Unlock()
-	if !ok {
-		return false, v.unknownErr()
+	entry, err := v.lookup(callID)
+	if err != nil {
+		return false, err
 	}
-
 	select {
 	case <-entry.done:
 		return true, v.consume(callID, entry, result)
@@ -877,38 +871,11 @@ const pollBudgetFraction = 4.0 / 5.0
 //
 // Returns [ErrUnknown] when callID is not known to this Venv.
 func (v *Venv) Poll(ctx context.Context, callID string, result any) (done bool, err error) {
-	v.pendingMu.Lock()
-	entry, ok := v.calls[callID]
-	v.pendingMu.Unlock()
-	if !ok {
-		return false, v.unknownErr()
-	}
-
-	// A completed call is delivered even when ctx has no time left
-	select {
-	case <-entry.done:
-		return true, v.consume(callID, entry, result)
-	default:
-	}
-	err = ctx.Err()
-	if err != nil {
-		return false, err
-	}
-
 	var window <-chan time.Time
 	if deadline, ok := ctx.Deadline(); ok {
-		timer := time.NewTimer(time.Duration(float64(time.Until(deadline)) * pollBudgetFraction))
-		defer timer.Stop()
-		window = timer.C
+		window = time.After(time.Duration(float64(time.Until(deadline)) * pollBudgetFraction))
 	}
-	select {
-	case <-entry.done:
-		return true, v.consume(callID, entry, result)
-	case <-window:
-		return false, nil
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
+	return v.wait(ctx, window, callID, result)
 }
 
 // CallAndAwait is the synchronous convenience shape: Call followed by Await on the same
@@ -925,52 +892,38 @@ func (v *Venv) CallAndAwait(ctx context.Context, funcName string, args, result a
 	}
 	err = v.Await(ctx, callID, result)
 	if err != nil {
-		// Unless ctx ended, Await already removed the entry
-		v.pendingMu.Lock()
-		delete(v.calls, callID)
-		v.pendingMu.Unlock()
+		v.forget(callID) // unless ctx ended, Await already did
 	}
 	return err
 }
 
-// unknownErr is the error for a callID that has no entry: [ErrClosed] after Close, which drops them all.
-func (v *Venv) unknownErr() error {
-	if v.closed.Load() {
-		return ErrClosed
-	}
-	return ErrUnknown
-}
-
-// consume atomically removes the entry from the calls map and translates its result into an
-// Await/Result return value. The atomic check-then-delete ensures that two concurrent Awaits
-// on the same callID deliver to exactly one caller; the other sees the entry gone and
-// returns [ErrUnknown]. (The framework does not normally create concurrent Awaits — workflow
-// retries are sequential and Fork starts from a committed checkpoint — but the property
-// holds for any caller that constructs the race deliberately.)
+// consume removes the entry from the calls map and translates its result into an Await/Result return value.
+// Check and delete are atomic, so of two concurrent Awaits on the same callID exactly one gets the result;
+// the other sees the entry gone and returns [ErrUnknown].
 func (v *Venv) consume(callID string, entry *callEntry, result any) error {
 	v.pendingMu.Lock()
 	_, stillThere := v.calls[callID]
-	if !stillThere {
-		v.pendingMu.Unlock()
-		return v.unknownErr()
-	}
 	delete(v.calls, callID)
 	v.pendingMu.Unlock()
+	if !stillThere {
+		return v.unknownErr()
+	}
 
 	res := entry.result
-	if res.sentinelErr != nil {
-		return res.sentinelErr
-	}
-	if !res.ok {
-		return fmt.Errorf("python call %s failed: %s: %s", entry.funcName, res.errType, res.errMsg)
+	if res.err != nil {
+		return res.err
 	}
 	if result == nil {
 		return nil
 	}
-	if res.resultErr != nil {
-		return fmt.Errorf("python call %s returned an invalid result: %w", entry.funcName, res.resultErr)
+	value, err := res.value, res.valueErr
+	if err == nil {
+		value, err = normalizeFloats(value)
 	}
-	return json.Unmarshal(res.result, result, jsonv1.FormatDurationAsNano(true))
+	if err != nil {
+		return fmt.Errorf("python call %s returned an invalid result: %w", entry.funcName, err)
+	}
+	return json.Unmarshal(value, result, jsonv1.FormatDurationAsNano(true))
 }
 
 // completeCall is invoked by the dispatch goroutine when a call_done frame arrives. It stores
@@ -978,37 +931,29 @@ func (v *Venv) consume(callID string, entry *callEntry, result any) error {
 // removed here; consumption happens in [Venv.Await] / [Venv.Result] so that a caller that
 // hasn't reached its Await yet can still observe the result, and TTL eviction has visibility
 // to age out orphan results.
-func (v *Venv) completeCall(callID string, res callResult) {
+func (v *Venv) completeCall(frame *inboundFrame) {
 	v.pendingMu.Lock()
 	defer v.pendingMu.Unlock()
-	entry, ok := v.calls[callID]
+	entry, ok := v.calls[frame.CallID]
 	if !ok {
 		return
 	}
-	select {
-	case <-entry.done:
-		// Close or the worker's death already failed this call while its frame was being read
-		return
-	default:
+	res := callResult{value: frame.Result, valueErr: frame.decodeErr}
+	if !frame.OK {
+		res.err = fmt.Errorf("python call %s failed: %s: %s", entry.funcName, frame.ErrorType, frame.ErrorMessage)
 	}
-	entry.result = res
-	entry.completedAt = time.Now()
-	close(entry.done)
+	entry.complete(res)
 }
 
 // cleanupLoop is the background TTL evictor. It scans completed-but-not-consumed entries
 // once per ttl/2 (so an entry's worst-case lingering time is ttl + ttl/2) and drops any
-// whose completedAt + ttl is in the past. Stops when stopCleanup is closed by [Venv.Close].
-func (v *Venv) cleanupLoop(stop <-chan struct{}, ttl time.Duration) {
-	interval := ttl / 2
-	if interval < time.Second {
-		interval = time.Second
-	}
-	t := time.NewTicker(interval)
+// whose completedAt + ttl is in the past. Stops on [Venv.Close].
+func (v *Venv) cleanupLoop(ttl time.Duration) {
+	t := time.NewTicker(max(ttl/2, time.Second))
 	defer t.Stop()
 	for {
 		select {
-		case <-stop:
+		case <-v.closing.Done():
 			return
 		case now := <-t.C:
 			cutoff := now.Add(-ttl)
@@ -1094,18 +1039,13 @@ func (v *Venv) Close(ctx context.Context) error {
 	out := v.out
 	stdoutRW := v.stdoutRW
 	stderrRW := v.stderrRW
-	stopCleanup := v.stopCleanup
 	v.cmd = nil
 	v.stdin = nil
 	v.stdoutRW = nil
 	v.stderrRW = nil
-	v.stopCleanup = nil
 	baseDir := v.cfg.BaseDir
 	v.mu.Unlock()
 
-	if stopCleanup != nil {
-		close(stopCleanup)
-	}
 	if out != nil {
 		out.close(ErrClosed)
 	}
@@ -1126,14 +1066,7 @@ func (v *Venv) Close(ctx context.Context) error {
 	// that wakes, or that comes later, finds no entry and returns ErrClosed.
 	v.pendingMu.Lock()
 	for _, entry := range v.calls {
-		select {
-		case <-entry.done:
-			// already terminal
-		default:
-			entry.result = callResult{sentinelErr: ErrClosed}
-			entry.completedAt = time.Now()
-			close(entry.done)
-		}
+		entry.complete(callResult{err: ErrClosed})
 	}
 	v.calls = map[string]*callEntry{}
 	v.pendingMu.Unlock()
