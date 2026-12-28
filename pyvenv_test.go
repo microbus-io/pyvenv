@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1406,5 +1408,49 @@ func TestCompleteCall_RacesClose(t *testing.T) {
 		if err := v.Await(context.Background(), "a", nil); err != nil && !errors.Is(err, ErrClosed) {
 			t.Fatalf("Await = %v, want nil or ErrClosed", err)
 		}
+	}
+}
+
+// startVenv returns a started Venv that is closed when the test ends. It skips the test if there is no
+// Python to run it.
+func startVenv(t *testing.T, cfg Config) *Venv {
+	t.Helper()
+	hasPython3(t)
+	v, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = v.Close(context.Background()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return v
+}
+
+// TestClose_BaseDir asserts Close removes the temp directory that New created but keeps one that the
+// caller set, whose venv a later Venv reuses.
+func TestClose_BaseDir(t *testing.T) {
+	v, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = v.Close(context.Background())
+	if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
+		t.Errorf("temp BaseDir after Close: %v, want it removed", err)
+	}
+
+	dir := t.TempDir()
+	venvCfg := filepath.Join(dir, "venv", "pyvenv.cfg")
+	_ = startVenv(t, Config{BaseDir: dir}).Close(context.Background())
+	before, err := os.Stat(venvCfg)
+	if err != nil {
+		t.Fatalf("venv after Close: %v, want it kept", err)
+	}
+	startVenv(t, Config{BaseDir: dir})
+	after, err := os.Stat(venvCfg)
+	if err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("venv was created again rather than reused (err %v)", err)
 	}
 }

@@ -145,8 +145,9 @@ type Config struct {
 	MaxWorkers int
 
 	// BaseDir is the on-disk directory holding the venv tree (`<dir>/venv/`) and the
-	// worker output buffers (`<dir>/meta/`). Default: a temp directory created by the
-	// module on first Start.
+	// worker output buffers (`<dir>/meta/`). A directory set here is kept by Close, so that a
+	// later Venv can reuse the venv in it. Default: a temp directory that New creates and
+	// Close removes.
 	BaseDir string
 
 	// OutputBufferKB sizes each of the two ring files per stream. Each Venv has
@@ -169,6 +170,8 @@ type Config struct {
 // Call from multiple goroutines.
 type Venv struct {
 	cfg Config
+
+	ownsBaseDir bool // BaseDir is a temp directory that New created, which Close removes.
 
 	startMu sync.Mutex // serializes Start; one Start at a time per Venv.
 
@@ -255,7 +258,8 @@ func New(cfg Config) (*Venv, error) {
 	if cfg.ResultCacheTTL == 0 {
 		cfg.ResultCacheTTL = 15 * time.Minute
 	}
-	if cfg.BaseDir == "" {
+	ownsBaseDir := cfg.BaseDir == ""
+	if ownsBaseDir {
 		dir, err := os.MkdirTemp("", "pyvenv-")
 		if err != nil {
 			return nil, fmt.Errorf("create temp BaseDir: %w", err)
@@ -263,8 +267,9 @@ func New(cfg Config) (*Venv, error) {
 		cfg.BaseDir = dir
 	}
 	return &Venv{
-		cfg:   cfg,
-		calls: map[string]*callEntry{},
+		cfg:         cfg,
+		ownsBaseDir: ownsBaseDir,
+		calls:       map[string]*callEntry{},
 	}, nil
 }
 
@@ -902,8 +907,8 @@ func (v *Venv) TailStdErr() []byte {
 	return rw.Tail()
 }
 
-// Close kills the subprocess, closes the ring writers, removes the on-disk venv directory, and
-// marks the Venv terminal. In-flight Await returns [ErrClosed]. Idempotent.
+// Close kills the subprocess, closes the ring writers, and marks the Venv terminal. It removes
+// the temp directory that New created, but not a [Config.BaseDir] that the caller set. In-flight Await returns [ErrClosed]. Idempotent.
 func (v *Venv) Close(ctx context.Context) error {
 	if !v.closed.CompareAndSwap(false, true) {
 		return nil
@@ -957,7 +962,7 @@ func (v *Venv) Close(ctx context.Context) error {
 	}
 	v.pendingMu.Unlock()
 
-	if baseDir != "" {
+	if v.ownsBaseDir {
 		_ = os.RemoveAll(baseDir)
 	}
 	return nil

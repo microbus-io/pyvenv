@@ -261,7 +261,8 @@ delivered even when ctx has no time left.
 - **`BaseDir` defaults to a `MkdirTemp` directory created by `New`**, not by `Start`. The
   default temp dir is created eagerly so `Close` always has something to clean up. A caller
   that wants persistent venvs (e.g. for fast reuse across program restarts) must set
-  `BaseDir` explicitly.
+  `BaseDir` explicitly. `Close` removes only the default temp dir, never a `BaseDir` that the
+  caller set.
 
 - **`venv` binary existence check skips bootstrap.** Start checks `BaseDir/venv/bin/python`
   and skips `python3 -m venv` if it exists. A partially-created venv (interrupted bootstrap)
