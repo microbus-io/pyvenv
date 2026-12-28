@@ -317,6 +317,10 @@ delivered even when ctx has no time left.
   that don't need a real venv use the unit-test entry points (`TestNew_*`, `TestCall_NotReady`,
   etc.) which never call `Start`.
 
+- **Windows is not supported.** The worker's output pipe is passed with `cmd.ExtraFiles`, which
+  Windows lacks, and the paths assume `venv/bin`. The package still compiles there
+  (`proc_other.go`), so that a program that only imports it can be built.
+
 - **`hasPython3` skips, doesn't fail.** Tests that need a real Python skip when `python3 -m
   venv --help` fails, so the suite stays green on minimal CI images without `python3-venv`.
   The CI workflow runs the same check as a step of its own, so there a missing `venv` fails the

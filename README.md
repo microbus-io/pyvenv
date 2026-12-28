@@ -33,6 +33,8 @@ go get github.com/microbus-io/pyvenv
 Requires Go 1.27.3, and `python3` (and the standard library `venv` module) on the host's
 PATH at runtime, or an explicit `PythonInterpreter` config value.
 
+Runs on Unix systems, such as Linux and macOS. The package compiles on Windows, but `Start` fails there.
+
 ## Usage
 
 ```go
