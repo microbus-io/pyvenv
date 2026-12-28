@@ -1917,3 +1917,25 @@ def spawn(args):
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestStart_CancelWithSubprocess asserts a canceled Start returns promptly even if a subprocess of the sources
+// holds on to the output pipes.
+func TestStart_CancelWithSubprocess(t *testing.T) {
+	requirePython3(t)
+	v := newVenv(t, Config{Sources: []string{"import subprocess\nsubprocess.Popen(['sleep', '5'])\n", slowSource}})
+	ctx, cancel := context.WithCancel(testCtx(t, 30*time.Second))
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- v.Start(ctx) }()
+	for !loadingSources(v) && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	began := time.Now()
+	if err := <-started; !errors.Is(err, context.Canceled) {
+		t.Errorf("Start = %v, want Canceled", err)
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("Start returned %v after it was canceled", took)
+	}
+}

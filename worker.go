@@ -37,6 +37,9 @@ type worker struct {
 	exited chan struct{}  // closed once the worker has exited and its frames are dispatched
 
 	exitErr error // wraps ErrDied; set before exited is closed
+
+	killOnce sync.Once
+	killed   chan struct{} // closed by kill
 }
 
 // drainTimeout bounds the wait for the worker's pipes to reach EOF after it exits. A subprocess that Python
@@ -86,6 +89,7 @@ func (v *Venv) spawnWorker() (*worker, error) {
 		out:    newFrameQueue(),
 		loaded: make(chan error, 1),
 		exited: make(chan struct{}),
+		killed: make(chan struct{}),
 	}
 	v.mu.Lock()
 	v.worker = w
@@ -106,7 +110,12 @@ func (v *Venv) spawnWorker() (*worker, error) {
 		select {
 		case <-drained:
 		case <-time.After(drainTimeout):
-		case <-v.closing.Done():
+		case <-w.killed:
+			// No result is wanted anymore, only what the worker printed, and that is there already
+			select {
+			case <-drained:
+			case <-time.After(drainTimeout / 20):
+			}
 		}
 		closeAll(ours)
 	}
@@ -142,6 +151,7 @@ func (w *worker) load(ctx context.Context, sources []string) error {
 
 // kill ends the worker without waiting for it to exit.
 func (w *worker) kill() {
+	w.killOnce.Do(func() { close(w.killed) })
 	_ = w.frames.Close()
 	_ = w.cmd.Process.Kill()
 }

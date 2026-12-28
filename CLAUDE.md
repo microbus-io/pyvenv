@@ -318,6 +318,7 @@ delivered even when ctx has no time left.
   the latter as soon as the process exits, which lost a result that the worker had written but the
   frame reader hadn't read. `waitLoop` lets the readers reach EOF before it declares the worker dead,
   for at most `drainTimeout`, since a subprocess that outlives the worker can hold the pipes open.
+  It waits a fraction of that for a worker that the Go side killed.
 
 - **The worker ends with `os._exit`, so `atexit` handlers don't run.** `Close` kills the
   worker, so they can't be relied on in any case. The worker calls `os._exit` when its
