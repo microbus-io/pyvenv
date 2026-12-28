@@ -1292,3 +1292,39 @@ func TestCall_DuplicateNames(t *testing.T) {
 		t.Errorf("result = %v, want %v", out, want)
 	}
 }
+
+// TestCall_DeepResultFailsCall asserts a result nested too deeply to decode fails the call rather than
+// leaving the caller waiting. Python itself refuses to encode it in some versions.
+func TestCall_DeepResultFailsCall(t *testing.T) {
+	if !hasPython3(t) {
+		return
+	}
+	v, err := New(Config{
+		Sources: []string{
+			`def deep(args):
+    r = []
+    for _ in range(20000):
+        r = [r]
+    return r
+`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := v.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var out any
+	callCtx, callCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer callCancel()
+	err = v.CallAndAwait(callCtx, "deep", nil, &out)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("CallAndAwait = %v, want the call to fail", err)
+	}
+}

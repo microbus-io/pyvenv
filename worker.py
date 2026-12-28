@@ -95,6 +95,7 @@ def handle_call(executor, call_id, func_name, args):
     def _done(future):
         try:
             result = future.result()
+            # The result goes last, so that the Go side knows the callID if it can't decode the result.
             write_frame({
                 "type": "call_done",
                 "callID": call_id,

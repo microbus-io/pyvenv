@@ -67,10 +67,15 @@ type inboundFrame struct {
 	ErrorMessage string         `json:"errorMessage"`
 	ErrorType    string         `json:"errorType"`
 	Result       jsontext.Value `json:"result"`
+
+	// decodeErr is set when the frame could not be decoded in full. The fields ahead of the failure are set.
+	decodeErr error
 }
 
 // readFrames pulls length-prefixed JSON frames from r and hands each to onFrame until r reports
-// EOF or another error. Returns the terminating error (nil on clean EOF).
+// EOF or another error. Returns the terminating error (nil on clean EOF). A frame that cannot be decoded in
+// full, such as one whose result is nested too deeply, is handed over with its decodeErr set. The worker
+// writes the result last, so the callID of such a frame is known and its call can be failed.
 func readFrames(r io.Reader, onFrame func(*inboundFrame)) error {
 	br := bufio.NewReader(r)
 	for {
@@ -89,11 +94,7 @@ func readFrames(r io.Reader, onFrame func(*inboundFrame)) error {
 		// Invalid UTF-8 in a result must not drop the frame, which would leave its caller waiting:
 		// normalizeFloats reads the result strictly and fails the call instead.
 		var frame inboundFrame
-		err := json.Unmarshal(body, &frame, jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
-		if err != nil {
-			// Skip malformed frames rather than tearing down the worker.
-			continue
-		}
+		frame.decodeErr = json.Unmarshal(body, &frame, jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
 		onFrame(&frame)
 	}
 }

@@ -169,8 +169,11 @@ A Python dict such as `{1: "a", "1": "b"}` is written with a duplicate name. All
 therefore drops all but the last with `dropDuplicateNames`, on a second pass that only such a result pays for.
 
 The frame is decoded with `AllowInvalidUTF8` and `AllowDuplicateNames`, but its result is walked with invalid UTF-8
-refused. A frame that fails to decode is skipped, and its caller would wait until its ctx ends. A result with a lone
-surrogate, which Python's `json.dumps` writes as an escape, fails the call instead.
+refused, so a lone surrogate, which Python's `json.dumps` writes as an escape, fails the call.
+
+A frame must never be dropped silently, since its caller would wait until its ctx ends. One that fails to decode, such
+as a result nested beyond the 10,000 levels that `jsontext` allows, is logged and dispatched with `decodeErr` set, which
+fails the call. This relies on `worker.py` writing `result` last in the frame, after `callID` and `ok`.
 
 ### Errors from Python: type + message + traceback
 

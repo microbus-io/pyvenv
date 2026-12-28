@@ -174,7 +174,8 @@ The arguments and the result are encoded with `encoding/json/v2`:
 - Integers are exact at any size that the Go type holds. A whole float, such as `6 / 2`, which Python writes as `3.0`,
   can be read into a Go integer.
 - When two keys of a dict have the same JSON name, such as `1` and `"1"`, the last one wins.
-- A result that is not valid JSON, such as one with a string that holds a lone surrogate, fails the call with an error.
+- A result that is not valid JSON, such as one with a string that holds a lone surrogate, or that is nested more
+  than about 10,000 levels deep, fails the call with an error.
   A caller that passes a nil result is not failed by it.
 
 ## Result cache

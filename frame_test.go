@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json/jsontext"
+	"strings"
 	"testing"
 )
 
@@ -66,14 +67,19 @@ func TestReadFrames_InvalidResultKeepsFrame(t *testing.T) {
 		`{"type": "call_done", "callID": "a", "ok": true, "result": {"s": "\ud800"}}`,
 		"{\"type\": \"call_done\", \"callID\": \"b\", \"ok\": true, \"result\": \"\xff\"}",
 		`{"type": "call_done", "callID": "c", "ok": true, "result": 3.0, "extra": 1}`,
+		`{"type": "call_done", "callID": "d", "ok": true, "result": ` + strings.Repeat("[", 20000) + strings.Repeat("]", 20000) + `}`,
 	} {
 		var header [4]byte
 		binary.BigEndian.PutUint32(header[:], uint32(len(body)))
 		stream.Write(header[:])
 		stream.WriteString(body)
 	}
-	var ids []string
+	var ids, malformed []string
 	err := readFrames(&stream, func(f *inboundFrame) {
+		if f.decodeErr != nil {
+			malformed = append(malformed, f.Type+":"+f.CallID)
+			return
+		}
 		ids = append(ids, f.CallID)
 	})
 	if err != nil {
@@ -81,5 +87,8 @@ func TestReadFrames_InvalidResultKeepsFrame(t *testing.T) {
 	}
 	if len(ids) != 3 || ids[0] != "a" || ids[1] != "b" || ids[2] != "c" {
 		t.Errorf("frames = %v, want [a b c]", ids)
+	}
+	if len(malformed) != 2 || malformed[0] != ":" || malformed[1] != "call_done:d" {
+		t.Errorf("malformed frames = %q, want an unidentified one and call_done:d", malformed)
 	}
 }

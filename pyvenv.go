@@ -214,7 +214,8 @@ type callResult struct {
 	errMsg  string
 	errType string
 
-	// resultErr is set when the worker's result is not valid JSON, such as one with invalid UTF-8.
+	// resultErr is set when the worker's result is not valid JSON, such as one with invalid UTF-8,
+	// or is nested too deeply to decode.
 	resultErr error
 
 	// sentinelErr, if non-nil, is the exact error to return to the Await/Result caller. Set
@@ -502,6 +503,10 @@ func (v *Venv) waitLoop(cmd *exec.Cmd) {
 
 // dispatch routes a single received frame to the appropriate handler.
 func (v *Venv) dispatch(frame *inboundFrame) {
+	if frame.decodeErr != nil {
+		v.logError(context.Background(), "worker sent a malformed frame",
+			"type", frame.Type, "callID", frame.CallID, "error", frame.decodeErr)
+	}
 	switch frame.Type {
 	case frameReady:
 		v.workerReadyOnce.Do(func() {
@@ -511,7 +516,9 @@ func (v *Venv) dispatch(frame *inboundFrame) {
 		v.completeOp(frame.OpID, opResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType})
 	case frameCallDone:
 		res := callResult{ok: frame.OK, errMsg: frame.ErrorMessage, errType: frame.ErrorType}
-		if frame.OK {
+		if frame.decodeErr != nil {
+			res.resultErr = frame.decodeErr
+		} else if frame.OK {
 			res.result, res.resultErr = normalizeFloats(frame.Result)
 		}
 		v.completeCall(frame.CallID, res)
