@@ -117,7 +117,7 @@ type LivenessCallback func(state State, err error)
 
 // Logger is the destination for diagnostic logs (subprocess lifecycle, pip output, worker
 // crashes). The minimal surface lets callers wrap any sink (slog, log, a framework's own
-// logger) with a small adapter.
+// logger) with a small adapter. It may call Close but not Start.
 type Logger interface {
 	LogInfo(ctx context.Context, msg string, kv ...any)
 	LogError(ctx context.Context, msg string, kv ...any)
@@ -421,7 +421,7 @@ func (v *Venv) ensureVenv(ctx context.Context) error {
 	if !interrupted && venvBinaryExists(v.venvDir()) {
 		return nil
 	}
-	v.logInfo(ctx, "creating venv", "dir", v.venvDir())
+	v.logStart(ctx, "creating venv", "dir", v.venvDir())
 	if err := os.WriteFile(v.metaPath(creatingMarker), nil, 0o644); err != nil {
 		return err
 	}
@@ -446,7 +446,7 @@ func (v *Venv) installRequirements(ctx context.Context) error {
 		return nil
 	}
 	// Only their number, since a requirement can be a URL with credentials in it
-	v.logInfo(ctx, "pip install", "packages", len(v.cfg.Requirements))
+	v.logStart(ctx, "pip install", "packages", len(v.cfg.Requirements))
 	// An install that fails can leave the venv changed, so the marker no longer describes it
 	_ = os.Remove(v.metaPath(requirementsMarker))
 	args := append([]string{"install"}, v.cfg.Requirements...)
@@ -455,6 +455,17 @@ func (v *Venv) installRequirements(ctx context.Context) error {
 	}
 	_ = os.WriteFile(v.metaPath(requirementsMarker), []byte(want), 0o644)
 	return nil
+}
+
+// logStart logs a step of Start. It doesn't wait for the Logger past the end of ctx, so that a Logger may call
+// Close, which ends the ctx and then waits for Start to return.
+func (v *Venv) logStart(ctx context.Context, msg string, kv ...any) {
+	logged := make(chan struct{})
+	go func() {
+		defer close(logged)
+		v.logInfo(ctx, msg, kv...)
+	}()
+	waitDone(ctx, nil, logged)
 }
 
 // run runs a command to completion with its output going to the rings. When ctx ends, the command is killed

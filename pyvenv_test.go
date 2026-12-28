@@ -1939,3 +1939,34 @@ func TestStart_CancelWithSubprocess(t *testing.T) {
 		t.Errorf("Start returned %v after it was canceled", took)
 	}
 }
+
+// closingLogger closes the Venv on the first message.
+type closingLogger struct{ v *Venv }
+
+func (l *closingLogger) LogInfo(ctx context.Context, msg string, kv ...any) {
+	_ = l.v.Close(context.Background())
+}
+func (l *closingLogger) LogError(ctx context.Context, msg string, kv ...any) {}
+
+// TestClose_FromLogger asserts a Logger can close the Venv from within Start.
+func TestClose_FromLogger(t *testing.T) {
+	logger := &closingLogger{}
+	v, err := New(Config{Logger: logger})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	logger.v = v
+	started := make(chan error, 1)
+	go func() { started <- v.Start(context.Background()) }()
+	select {
+	case err := <-started:
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("Start = %v, want ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start and Close wait for each other")
+	}
+	if err := v.Close(testCtx(t, 10*time.Second)); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
