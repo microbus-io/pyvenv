@@ -63,41 +63,46 @@ func newRingWriter(dir, base string, capBytes int) (*ringWriter, error) {
 
 // Write appends to the active buffer, rotating as needed. If a single write exceeds capBytes,
 // only the last capBytes bytes are retained.
+//
+// Until the writer is closed, Write reports all of p as written, even if p was trimmed or the disk
+// refused it. An io.Copy that feeds the ring stops at a short write or an error, and Python would then
+// block or fail on its next print. Losing output is the lesser harm.
 func (r *ringWriter) Write(p []byte) (n int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.active == nil {
 		return 0, errors.New("ring writer closed")
 	}
+	n = len(p)
 	if len(p) > r.capBytes {
 		p = p[len(p)-r.capBytes:]
 	}
 	if r.written+len(p) > r.capBytes {
-		if err = r.rotateLocked(); err != nil {
-			return 0, err
+		if err := r.rotateLocked(); err != nil {
+			return n, nil
 		}
 	}
-	n, err = r.active.Write(p)
-	r.written += n
-	return n, err
+	written, _ := r.active.Write(p)
+	r.written += written
+	return n, nil
 }
 
+// rotateLocked switches to the other file. If it fails, the fields are unchanged and the next Write tries again.
 func (r *ringWriter) rotateLocked() error {
-	if err := r.active.Close(); err != nil {
-		return err
-	}
 	var nextName string
 	if filepath.Base(r.activeP) == r.base+"-a" {
 		nextName = r.base + "-b"
 	} else {
 		nextName = r.base + "-a"
 	}
-	r.other = r.activeP
-	r.activeP = filepath.Join(r.dir, nextName)
-	f, err := os.Create(r.activeP)
+	nextP := filepath.Join(r.dir, nextName)
+	f, err := os.Create(nextP)
 	if err != nil {
 		return err
 	}
+	_ = r.active.Close()
+	r.other = r.activeP
+	r.activeP = nextP
 	r.active = f
 	r.written = 0
 	return nil

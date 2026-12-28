@@ -1597,3 +1597,21 @@ func TestStart_Requirements(t *testing.T) {
 	}
 	check()
 }
+
+// TestCall_SmallOutputBuffer asserts output larger than the buffer neither fails nor blocks Python.
+func TestCall_SmallOutputBuffer(t *testing.T) {
+	v := startVenv(t, Config{OutputBufferKB: 1, Sources: []string{`import sys
+def flood(args):
+    for f in (sys.stdout, sys.stderr):
+        f.write("x" * 400000 + "\\n")
+        f.flush()
+    return 1
+`}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for range 2 {
+		if err := v.CallAndAwait(ctx, "flood", nil, nil); err != nil {
+			t.Fatalf("flood: %v", err)
+		}
+	}
+}
