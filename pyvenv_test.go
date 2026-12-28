@@ -2206,3 +2206,24 @@ os.close(3)
 		t.Errorf("Start = %v, want ErrDied", err)
 	}
 }
+
+// TestCall_ForkInResult asserts a child that is forked as the result is encoded can't respond for its parent.
+func TestCall_ForkInResult(t *testing.T) {
+	v := startVenv(t, Config{Sources: []string{`import datetime, os
+class Forking(datetime.date):
+    def __str__(self):
+        pid = os.fork()
+        if pid == 0:
+            if self.day == 2: raise ValueError("child")
+            return "child"
+        return "parent %d" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+def fork(day): return Forking(2026, 1, day)
+`}})
+	ctx := testCtx(t, 10*time.Second)
+	for day, want := range map[int]string{1: "parent 0", 2: "parent 1"} {
+		var out string
+		if err := v.CallAndAwait(ctx, "fork", day, &out); err != nil || out != want {
+			t.Errorf("fork on day %d = %q, %v, want %q", day, out, err, want)
+		}
+	}
+}

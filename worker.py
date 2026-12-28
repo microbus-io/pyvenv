@@ -70,7 +70,8 @@ def _encode_other(obj):
 
 def write_frame(obj):
     # NaN and Infinity are not valid JSON and the Go side would drop the frame, so raise instead.
-    data = _dumps(obj, default=_encode_other, allow_nan=False).encode("utf-8")
+    # Encoding can run Python code too, such as the __str__ of a result
+    data = run_user_code(lambda: _dumps(obj, default=_encode_other, allow_nan=False)).encode("utf-8")
     with _frames_out_lock:
         _frames_out.write(struct.pack(">I", len(data)))
         _frames_out.write(data)
