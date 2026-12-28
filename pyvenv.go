@@ -214,6 +214,7 @@ type Venv struct {
 	// closing is canceled by Close, to interrupt a Start in progress.
 	closing       context.Context
 	cancelClosing context.CancelFunc
+	closeDone     chan struct{} // closed when Close is done
 }
 
 type venvState int
@@ -300,6 +301,7 @@ func New(cfg Config) (*Venv, error) {
 
 		closing:       closing,
 		cancelClosing: cancelClosing,
+		closeDone:     make(chan struct{}),
 	}, nil
 }
 
@@ -1052,11 +1054,20 @@ func (v *Venv) TailStdErr() []byte {
 // Close kills the subprocess, closes the ring writers, and marks the Venv terminal. It removes
 // the temp directory that New created, but not a [Config.BaseDir] that the caller set. A Start in
 // progress is interrupted and returns [ErrClosed]. In-flight Await returns [ErrClosed].
-// Results that were not claimed are dropped. Idempotent.
+// Results that were not claimed are dropped.
+//
+// Idempotent. A Close while another is in progress waits for it to finish, or returns ctx.Err() if ctx
+// ends first.
 func (v *Venv) Close(ctx context.Context) error {
 	if !v.closed.CompareAndSwap(false, true) {
-		return nil
+		select {
+		case <-v.closeDone:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	defer close(v.closeDone)
 	// Interrupt a Start in progress and wait for it to return, so that it can't go on to spawn a worker
 	// or to write to BaseDir after they are cleaned up here. A Start from now on returns ErrClosed.
 	v.cancelClosing()

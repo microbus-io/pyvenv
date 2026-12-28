@@ -2123,3 +2123,31 @@ func TestCall_UndecodableArgs(t *testing.T) {
 		}
 	}
 }
+
+// TestClose_Concurrent asserts a second Close returns only once the first one is done, or its own ctx ends.
+func TestClose_Concurrent(t *testing.T) {
+	v, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	v.startLock <- struct{}{} // as a Start in progress does, which holds up the first Close
+	first := make(chan error, 1)
+	go func() { first <- v.Close(context.Background()) }()
+	for !v.closed.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := v.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("second Close = %v while the first is in progress, want DeadlineExceeded", err)
+	}
+	second := make(chan error, 1)
+	go func() { second <- v.Close(context.Background()) }()
+	<-v.startLock
+	if err := errors.Join(<-first, <-second); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if _, err := os.Stat(v.cfg.BaseDir); !os.IsNotExist(err) {
+		t.Errorf("BaseDir after Close: %v, want it removed", err)
+	}
+}
