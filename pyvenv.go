@@ -477,8 +477,9 @@ func (v *Venv) ensureVenv(ctx context.Context) error {
 }
 
 // indirectRequirement matches requirements that depend on something other than their own text: another file, or
-// an environment variable.
-var indirectRequirement = regexp.MustCompile(`(?m)^\s*(-r|-c|--requirement|--constraint)|\$\{`)
+// an environment variable. An option can follow others on its line, be quoted, or be abbreviated. A match too many
+// only costs a run of pip.
+var indirectRequirement = regexp.MustCompile(`(^|\s)["']?(-r|-c|--requirem|--c)|\$\{`)
 
 // installRequirements runs pip install if the requirements changed since the last successful install, or if
 // their text alone can't tell.

@@ -2205,3 +2205,24 @@ def statuses(args): return [raised, loaded]
 		t.Errorf("statuses of the children = %v, %v, want [1 0]", out, err)
 	}
 }
+
+func TestIndirectRequirement(t *testing.T) {
+	for text, want := range map[string]bool{
+		"-r other.txt":                                true,
+		"-rother.txt":                                 true,
+		"pandas\n  -c limits.txt":                     true,
+		"--requirement=other.txt":                     true,
+		"--no-index -r other.txt":                     true,
+		"--no-index --constraint limits.txt":          true,
+		`--no-index "-r" other.txt`:                   true,
+		"--index-url https://${TOKEN}@host/simple":    true,
+		"pandas==2.2.0\nscikit-learn>=1,<2":           false,
+		"zero-r==1.0\nx-c-y":                          false,
+		"--require-hashes\npandas==1 --hash=sha256:0": false,
+		"--index-url https://host/simple":             false,
+	} {
+		if got := indirectRequirement.MatchString(text); got != want {
+			t.Errorf("indirectRequirement matches %q = %v, want %v", text, got, want)
+		}
+	}
+}
