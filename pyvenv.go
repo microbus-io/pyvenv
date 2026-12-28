@@ -314,12 +314,18 @@ func New(cfg Config) (*Venv, error) {
 func (v *Venv) Start(ctx context.Context) error {
 	// Serialize Start: a second concurrent Start blocks until the first finishes, then
 	// observes the resulting state and returns immediately if Ready.
+	if v.closed.Load() {
+		return ErrClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	select {
 	case v.startLock <- struct{}{}:
 	case <-ctx.Done():
+		if v.closed.Load() {
+			return ErrClosed
+		}
 		return ctx.Err()
 	case <-v.closing.Done():
 		return ErrClosed

@@ -2151,3 +2151,21 @@ func TestClose_Concurrent(t *testing.T) {
 		t.Errorf("BaseDir after Close: %v, want it removed", err)
 	}
 }
+
+// TestStart_AfterClose asserts Start on a closed Venv returns ErrClosed, whatever the state of its ctx.
+func TestStart_AfterClose(t *testing.T) {
+	v, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = v.Close(context.Background())
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 {
+		for _, ctx := range []context.Context{context.Background(), canceled} {
+			if err := v.Start(ctx); !errors.Is(err, ErrClosed) {
+				t.Fatalf("Start = %v, want ErrClosed", err)
+			}
+		}
+	}
+}
