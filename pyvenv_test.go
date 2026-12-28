@@ -2175,3 +2175,15 @@ func TestResultCacheTTL(t *testing.T) {
 		t.Errorf("running call = %v, %v, want it still there", done, err)
 	}
 }
+
+// TestStart_InUseWithMetaDeleted asserts a BaseDir stays locked even if all that a Venv put in it is deleted.
+func TestStart_InUseWithMetaDeleted(t *testing.T) {
+	cfg := Config{BaseDir: t.TempDir()}
+	startVenv(t, cfg)
+	if err := os.RemoveAll(filepath.Join(cfg.BaseDir, "meta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := newVenv(t, cfg).Start(testCtx(t, 30*time.Second)); !errors.Is(err, ErrInUse) {
+		t.Errorf("Start of a second = %v, want ErrInUse", err)
+	}
+}

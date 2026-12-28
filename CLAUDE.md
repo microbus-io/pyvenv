@@ -296,8 +296,9 @@ delivered even when ctx has no time left.
   `BaseDir` explicitly. `Close` removes only the default temp dir, never a `BaseDir` that the
   caller set.
 
-- **`BaseDir/meta/.lock` is locked from `Start` to `Close`** with `flock`, which the kernel releases
-  if the process dies. Two Venvs in one directory would create the venv over each other, run pip
+- **`BaseDir` is locked from `Start` to `Close`** with `flock`, which the kernel releases if the
+  process dies. The lock is on the directory itself: a lock file could be deleted, and the next Venv
+  would then lock a new one. Two Venvs in one directory would create the venv over each other, run pip
   concurrently and truncate each other's output. On a file system without locks, such as some NFS
   mounts, there is no such protection and Start doesn't complain.
 

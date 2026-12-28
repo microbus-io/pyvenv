@@ -20,7 +20,7 @@ package pyvenv
 
 import "os"
 
-// lockFile only creates the file at path where there is no flock.
-func lockFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+// lockDir only opens the directory where there is no flock.
+func lockDir(path string) (*os.File, error) {
+	return os.Open(path)
 }

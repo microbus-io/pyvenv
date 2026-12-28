@@ -405,35 +405,33 @@ func (v *Venv) metaPath(name string) string {
 	return filepath.Join(v.cfg.BaseDir, "meta", name)
 }
 
-// openMeta creates the meta directory, locks it and opens the rings in it, unless a prior Start did and nothing
+// openMeta locks BaseDir, creates the meta directory and opens the rings in it, unless a prior Start did and nothing
 // has deleted them since, as a cleaner of temp files may.
 func (v *Venv) openMeta() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	lockPath := v.metaPath(".lock")
 	if v.stdoutRW != nil {
-		if _, err := os.Stat(lockPath); err == nil && v.stdoutRW.intact() && v.stderrRW.intact() {
+		if v.stdoutRW.intact() && v.stderrRW.intact() {
 			return nil
 		}
 		_ = v.stdoutRW.Close()
 		_ = v.stderrRW.Close()
 		v.stdoutRW, v.stderrRW = nil, nil
 	}
+	// BaseDir may be another directory by now, so the lock is taken anew
 	_ = v.lock.Close() // harmless if nil
 	v.lock = nil
 
+	perm := os.FileMode(0o755)
 	if v.ownsBaseDir {
-		// As private as MkdirTemp made it
-		if err := os.MkdirAll(v.cfg.BaseDir, 0o700); err != nil {
-			return err
-		}
+		perm = 0o700 // as MkdirTemp made it
 	}
-	if err := os.MkdirAll(v.metaPath(""), 0o755); err != nil {
+	if err := os.MkdirAll(v.cfg.BaseDir, perm); err != nil {
 		return err
 	}
-	// Locked before anything else is touched, since it may belong to another Venv
+	// Locked before anything in it is touched, since it may belong to another Venv
 	var err error
-	v.lock, err = lockFile(lockPath)
+	v.lock, err = lockDir(v.cfg.BaseDir)
 	if err != nil {
 		return fmt.Errorf("lock BaseDir %s: %w", v.cfg.BaseDir, err)
 	}

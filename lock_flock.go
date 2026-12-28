@@ -23,11 +23,11 @@ import (
 	"syscall"
 )
 
-// lockFile takes an exclusive lock on the file at path, creating it if needed, and holds it until the returned
-// file is closed or the process ends. If the lock is taken, the error is [ErrInUse]. On a file system that
-// has no locks it returns the file regardless.
-func lockFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+// lockDir takes an exclusive lock on the directory, and holds it until the returned file is closed or the process
+// ends. If the lock is taken, the error is [ErrInUse]. On a file system that has no locks it returns the file
+// regardless.
+func lockDir(path string) (*os.File, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
