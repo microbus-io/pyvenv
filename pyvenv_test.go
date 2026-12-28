@@ -18,8 +18,10 @@ package pyvenv
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -1713,5 +1715,22 @@ def boom(args): raise Mute()
 	err := v.CallAndAwait(ctx, "boom", nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "Mute") {
 		t.Errorf("boom = %v, want it to fail with Mute", err)
+	}
+}
+
+// TestNew_DefaultLogger asserts a nil Logger logs to the standard logger.
+func TestNew_DefaultLogger(t *testing.T) {
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	v, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer v.Close(context.Background())
+	v.dispatch(&inboundFrame{Type: frameError, ErrorType: "ProtocolError", ErrorMessage: "bad frame"})
+	want := `ERROR pyvenv: worker reported error errorType="ProtocolError" errorMessage="bad frame"`
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("log = %q, want it to contain %q", buf.String(), want)
 	}
 }

@@ -69,6 +69,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -260,6 +261,9 @@ type opResult struct {
 func New(cfg Config) (*Venv, error) {
 	if cfg.PythonInterpreter == "" {
 		cfg.PythonInterpreter = "python3"
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = stdLogger{}
 	}
 	if cfg.MaxWorkers <= 0 {
 		cfg.MaxWorkers = 1
@@ -1079,15 +1083,31 @@ func (v *Venv) fireLiveness(state State, err error) {
 }
 
 func (v *Venv) logInfo(ctx context.Context, msg string, kv ...any) {
-	if v.cfg.Logger != nil {
-		v.cfg.Logger.LogInfo(ctx, msg, kv...)
-	}
+	v.cfg.Logger.LogInfo(ctx, msg, kv...)
 }
 
 func (v *Venv) logError(ctx context.Context, msg string, kv ...any) {
-	if v.cfg.Logger != nil {
-		v.cfg.Logger.LogError(ctx, msg, kv...)
+	v.cfg.Logger.LogError(ctx, msg, kv...)
+}
+
+// stdLogger is the default [Logger]. It writes to [log.Default].
+type stdLogger struct{}
+
+func (stdLogger) LogInfo(ctx context.Context, msg string, kv ...any) {
+	log.Print(formatLog("INFO", msg, kv))
+}
+
+func (stdLogger) LogError(ctx context.Context, msg string, kv ...any) {
+	log.Print(formatLog("ERROR", msg, kv))
+}
+
+func formatLog(level string, msg string, kv []any) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s pyvenv: %s", level, msg)
+	for i := 0; i+1 < len(kv); i += 2 {
+		fmt.Fprintf(&sb, " %v=%q", kv[i], fmt.Sprint(kv[i+1]))
 	}
+	return sb.String()
 }
 
 // --- helpers ---
